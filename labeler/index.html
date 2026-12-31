@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Card labeler</title>
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; margin: 0; height: 100vh; display: flex; }
+  aside { width: 280px; flex: none; padding: 12px; overflow-y: auto; box-sizing: border-box; }
+  canvas { flex: 1; min-width: 0; height: 100vh; background: #333; cursor: crosshair; }
+  h2 { font-size: 15px; margin: 16px 0 4px; }
+  button, input { font: inherit; }
+  #images button { display: block; width: 100%; text-align: left; margin: 2px 0; overflow-wrap: anywhere; }
+  #images button[aria-current=true] { background: #1a5fb4; color: #fff; }
+  #cards { padding-left: 20px; }
+  #name { width: 100%; box-sizing: border-box; padding: 6px; }
+  #message { color: #b00020; font-weight: bold; }
+</style>
+</head>
+<body>
+<aside>
+  <p id="step" role="status"></p>
+  <p id="message" role="alert"></p>
+  <form id="form" hidden>
+    <label for="name">Card name (Enter to save)</label>
+    <input id="name" autocomplete="off" spellcheck="false">
+  </form>
+  <button id="undo">Undo last corner (Esc)</button>
+  <h2>Cards in this image</h2>
+  <ol id="cards"></ol>
+  <h2>Images</h2>
+  <div id="images"></div>
+  <p id="skipped"></p>
+  <h2>How to</h2>
+  <p>Click the corners clockwise, starting at the <b>card's own top-left</b>, whichever way it is turned.
+  The name edge is drawn in yellow.</p>
+  <p>Click the card, not its sleeve. For rounded corners, click where the straight edges would meet.</p>
+  <p>Scroll to zoom, drag to move.</p>
+</aside>
+<canvas id="canvas"></canvas>
+
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('canvas'), ctx = canvas.getContext('2d');
+const STEPS = ['top-left', 'top-right', 'bottom-right', 'bottom-left'];
+
+let data, current = null, image = null;
+let corners = [];                      // the card being labeled
+let view = { x: 0, y: 0, scale: 1 };   // screen = image * scale + offset
+let saving = false;
+
+const cardsOf = name => data.labels[name]?.cards ?? [];
+
+// ---------- Drawing ----------
+
+function draw() {
+  const ratio = devicePixelRatio;
+  canvas.width = canvas.clientWidth * ratio;
+  canvas.height = canvas.clientHeight * ratio;
+  if (!image) return;
+  ctx.setTransform(view.scale * ratio, 0, 0, view.scale * ratio, view.x * ratio, view.y * ratio);
+  ctx.imageSmoothingEnabled = view.scale < 2;
+  ctx.drawImage(image, 0, 0);
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  for (const card of cardsOf(current)) drawCorners(card.corners, card.name);
+  drawCorners(corners, '');
+}
+
+function drawCorners(points, name) {
+  const p = points.map(([x, y]) => [x * view.scale + view.x, y * view.scale + view.y]);
+  const line = (a, b, color, width) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath(); ctx.moveTo(...a); ctx.lineTo(...b); ctx.stroke();
+  };
+  for (let i = 1; i < p.length; i++) if (i > 1) line(p[i - 1], p[i], '#00e5ff', 2);
+  if (p.length === 4) line(p[3], p[0], '#00e5ff', 2);
+  if (p.length > 1) line(p[0], p[1], '#ffeb3b', 4);
+  ctx.fillStyle = '#ff4081';
+  for (const [x, y] of p) { ctx.beginPath(); ctx.arc(x, y, 3, 0, 7); ctx.fill(); }
+  if (name) {
+    ctx.font = 'bold 15px system-ui';
+    ctx.textAlign = 'center';
+    const x = p.reduce((s, q) => s + q[0], 0) / 4, y = p.reduce((s, q) => s + q[1], 0) / 4;
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#000';
+    ctx.strokeText(name, x, y);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(name, x, y);
+  }
+}
+
+function showState() {
+  $('step').textContent = !data.images.length
+    ? `No images yet. Put PNG or JPG files in ${data.folder} and reload.`
+    : corners.length < 4 ? `Click the card's ${STEPS[corners.length]} corner` : 'Type the card name';
+  $('form').hidden = corners.length < 4;
+  $('undo').disabled = !corners.length;
+  $('images').replaceChildren(...data.images.map(name => {
+    const b = document.createElement('button');
+    b.textContent = `${name} (${cardsOf(name).length})`;
+    b.setAttribute('aria-current', name === current);
+    b.onclick = () => openImage(name);
+    return b;
+  }));
+  $('cards').replaceChildren(...cardsOf(current).map((card, i) => {
+    const li = document.createElement('li'), b = document.createElement('button');
+    b.textContent = 'Delete';
+    b.setAttribute('aria-label', `Delete ${card.name}`);
+    b.onclick = () => save(cardsOf(current).filter((_, j) => j !== i));
+    li.append(card.name + ' ', b);
+    return li;
+  }));
+  draw();
+}
+
+// ---------- Images and saving ----------
+
+async function openImage(name) {
+  if (corners.length || saving) {
+    $('message').textContent = 'Finish or undo the current card first.';
+    return;
+  }
+  $('message').textContent = '';
+  const next = new Image();
+  next.src = '/image/' + encodeURIComponent(name);
+  try {
+    await next.decode();
+  } catch {
+    $('message').textContent = `The browser can't open ${name}.`;
+    return;
+  }
+  image = next;
+  current = name;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const scale = Math.min(w / image.naturalWidth, h / image.naturalHeight) * 0.95;
+  view = { scale, x: (w - image.naturalWidth * scale) / 2, y: (h - image.naturalHeight * scale) / 2 };
+  showState();
+}
+
+async function save(cards) {
+  if (saving) return false;
+  saving = true;
+  const entry = { width: image.naturalWidth, height: image.naturalHeight, cards };
+  try {
+    const r = await fetch('/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image: current, ...entry }),
+    });
+    if (!r.ok) throw new Error(`server said ${r.status}`);
+    data.labels[current] = entry;
+    $('message').textContent = '';
+    return true;
+  } catch (e) {
+    $('message').textContent = `Not saved: ${e.message}. Is label.py still running?`;
+    return false;
+  } finally {
+    saving = false;
+    showState();
+  }
+}
+
+$('form').onsubmit = async e => {
+  e.preventDefault();
+  const name = $('name').value.trim();
+  if (!name) return;
+  if (await save([...cardsOf(current), { name, corners }])) {
+    corners = [];
+    $('name').value = '';
+    showState();
+  }
+};
+
+// ---------- Mouse and keyboard ----------
+
+// Clockwise and not crossed. The other way round would mirror the card.
+function isClockwise(p) {
+  return p.every((a, i) => {
+    const b = p[(i + 1) % 4], c = p[(i + 2) % 4];
+    return (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]) > 0;
+  });
+}
+
+function addCorner(x, y) {
+  if (!image || saving || corners.length === 4) return;
+  const round = v => Math.round(v * 10) / 10;
+  corners.push([round((x - view.x) / view.scale), round((y - view.y) / view.scale)]);
+  $('message').textContent = '';
+  if (corners.length === 4 && !isClockwise(corners)) {
+    corners = [];
+    $('message').textContent = 'Those corners were not clockwise. Click all four again.';
+  }
+  showState();
+  if (corners.length === 4) $('name').focus();
+}
+
+function undo() {
+  if (saving) return;
+  corners.pop();
+  $('message').textContent = '';
+  showState();
+}
+$('undo').onclick = undo;
+addEventListener('keydown', e => { if (e.key === 'Escape') undo(); });
+
+let press = null;
+canvas.onpointerdown = e => {
+  if (e.button !== 0) return;
+  canvas.setPointerCapture(e.pointerId);
+  press = { x: e.offsetX, y: e.offsetY, viewX: view.x, viewY: view.y, moved: false };
+};
+canvas.onpointermove = e => {
+  if (!press) return;
+  const dx = e.offsetX - press.x, dy = e.offsetY - press.y;
+  if (Math.hypot(dx, dy) > 4) press.moved = true;
+  if (press.moved) {
+    view.x = press.viewX + dx;
+    view.y = press.viewY + dy;
+    draw();
+  }
+};
+canvas.onpointerup = () => {
+  if (press && !press.moved) addCorner(press.x, press.y);
+  press = null;
+};
+canvas.onpointercancel = () => { press = null; };
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  const scale = Math.min(20, Math.max(0.05, view.scale * Math.exp(-e.deltaY * 0.0015)));
+  view.x = e.offsetX - (e.offsetX - view.x) * scale / view.scale;
+  view.y = e.offsetY - (e.offsetY - view.y) * scale / view.scale;
+  view.scale = scale;
+  draw();
+}, { passive: false });
+addEventListener('resize', draw);
+
+(async () => {
+  data = await (await fetch('/data')).json();
+  if (data.skipped.length) {
+    $('skipped').textContent = `Skipped, not PNG or JPG: ${data.skipped.join(', ')}`;
+  }
+  showState();
+  if (data.images.length) openImage(data.images[0]);
+})().catch(e => { $('message').textContent = `Could not load the image list: ${e.message}`; });
+</script>
+</body>
+</html>
