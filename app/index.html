@@ -44,6 +44,9 @@ const video = $('video'), outlines = $('outlines'), pen = outlines.getContext('2
 // How sure to be before naming a card. Measured with training/check.py.
 const SURE = { score: 0.55, margin: 0.08, looks: 2 };
 const SURE_SIDEWAYS = { score: 0.65, margin: 0.15, looks: 2 };   // a second guess has to be clearer
+// How sure the finder has to stay that something is a card before it gets an outline,
+// and how low that can drop before the outline goes away.
+const SHOW = 0.5, HIDE = 0.35, SEEN = 3;
 const GIVE_UP = 6;        // looks without an answer before saying "Failed to Identify"
 const DETAIL = 672 * 384;  // how many pixels the finder sees
 
@@ -51,7 +54,8 @@ let stream = null, tracks = [], nextTrack = 1, picked = null, opening = false;
 
 // ---------- The worker ----------
 
-const worker = new Worker('worker.js'), waiting = new Map();
+// Raise this number whenever anything in app/ changes, so phones don't mix old and new files.
+const worker = new Worker('worker.js?v=2'), waiting = new Map();
 let nextJob = 1;
 worker.onmessage = ({ data }) => {
   if (data.type === 'loading') {
@@ -145,13 +149,13 @@ async function run() {
       follow(found.map(f => ({ ...f, corners: f.corners.map(([x, y]) => [x * vw / w, y * vh / h]) })));
       draw();
       t = performance.now();
-      const turn = tracks.filter(k => !k.missed).sort((a, b) => urgency(b) - urgency(a)).slice(0, 2);
+      const turn = tracks.filter(k => k.shown && !k.missed).sort((a, b) => urgency(b) - urgency(a)).slice(0, 2);
       for (const k of turn) await look(k);
       draw();
       const now = performance.now();
       cycle = cycle ? cycle * 0.8 + (now - shown) * 0.2 : now - shown;
       shown = now;
-      $('stats').textContent = `${vw}x${vh}  ${(1000 / cycle).toFixed(1)}/s  find ${findTime.toFixed(0)} ms  match ${turn.length ? ((now - t) / turn.length).toFixed(0) : 0} ms  cards ${tracks.length}`;
+      $('stats').textContent = `${vw}x${vh}  ${(1000 / cycle).toFixed(1)}/s  find ${findTime.toFixed(0)} ms  match ${turn.length ? ((now - t) / turn.length).toFixed(0) : 0} ms  cards ${tracks.filter(k => k.shown).length}`;
       await new Promise(requestAnimationFrame);
     } catch (e) {
       $('stats').textContent = `Error: ${e.message}`;
@@ -192,13 +196,15 @@ function follow(found) {
     k.turn = k.turn.map((v, i) => v * 0.8 + f.turn[(i - best.s + 4) % 4]);
     k.missed = 0;
     k.hits++;
+    k.sure = k.sure * 0.7 + f.score * 0.3;
   }
-  for (const k of tracks) if (!used.has(k)) k.missed++;
+  for (const k of tracks) if (!used.has(k)) { k.missed++; k.sure *= 0.7; }
+  for (const k of tracks) k.shown = k.hits >= SEEN && k.sure > (k.shown ? HIDE : SHOW);
   for (const k of tracks) if (k.missed > 4) ask('forget', { track: k.id });
   tracks = tracks.filter(k => k.missed <= 4 && !(k.hits < 2 && k.missed));
   for (const f of found) {
     if (!used.has(f)) {
-      tracks.push({ id: nextTrack++, corners: f.corners, exact: f.corners, turn: f.turn, missed: 0, hits: 1, looks: 0, lookedAt: 0, state: 'scanning', card: null });
+      tracks.push({ id: nextTrack++, corners: f.corners, exact: f.corners, turn: f.turn, missed: 0, hits: 1, sure: f.score, shown: false, looks: 0, lookedAt: 0, state: 'scanning', card: null });
     }
   }
 }
@@ -250,7 +256,7 @@ function draw() {
   pen.setTransform(d * v.s, 0, 0, d * v.s, d * v.x, d * v.y);
   pen.lineJoin = 'round';
   for (const k of tracks) {
-    if (k.hits < 2) continue;
+    if (!k.shown) continue;
     pen.beginPath();
     k.corners.forEach(p => pen.lineTo(...p));
     pen.closePath();
@@ -264,7 +270,7 @@ outlines.onclick = e => {
   const v = toScreen(), x = (e.clientX - v.x) / v.s, y = (e.clientY - v.y) / v.s;
   let best = null;
   for (const k of tracks) {
-    if (k.hits < 2) continue;
+    if (!k.shown) continue;
     const m = middle(k.corners), d = Math.hypot(m[0] - x, m[1] - y);
     // Inside the card, or close enough for a finger on a small one.
     if (d < Math.max(reach(k.corners) * 0.75, 28 / v.s) && (!best || d < best.d)) best = { k, d };

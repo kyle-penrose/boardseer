@@ -1,6 +1,6 @@
 """Trains the network that finds cards in the camera picture.
 
-Usage: python training/train_finder.py [steps]     writes cache/finder.pt
+Usage: python training/train_finder.py [steps] [weights to start from]     writes cache/finder.pt
 Needs the scenes made by render.py.
 
 For every cell of a grid (one per 4 pixels) it predicts: is this a card's centre,
@@ -158,9 +158,9 @@ def develop(x):
     x = x * (1 + rand(0, 0.6) * (xx * angle.cos() + yy * angle.sin()))
     x = x * torch.cat([1 + warm, torch.ones_like(warm), 1 - warm], 1).clamp(0.1) * torch.exp(torch.randn(n, 3, 1, 1, device=d) * 0.06)
     x = x.clamp(1e-4) ** rand(0.65, 1.5) * rand(0.45, 1.25)
-    for p in (0.5, 0.25):
-        shine = torch.exp(-((xx - rand(-.5, .5)) ** 2 + (yy - rand(-.5, .5)) ** 2) / (2 * rand(0.03, 0.25) ** 2))
-        x = x + shine * rand(0.1, 0.8) * (rand(0, 1) < p)
+    for p in (0.6, 0.4, 0.2):
+        shine = torch.exp(-((xx - rand(-.5, .5)) ** 2 + (yy - rand(-.5, .5)) ** 2) / (2 * rand(0.02, 0.25) ** 2))
+        x = x + shine * rand(0.1, 1.6) * (rand(0, 1) < p)
     haze = rand(0, 0.15)
     x = (x * (1 - haze) + haze).clamp(0, 1)
     parts = []
@@ -195,10 +195,13 @@ def losses(out, heat, care, who, quads):
 
 def main():
     steps, batch = int(sys.argv[1]) if len(sys.argv) > 1 else 6000, 32
-    model = Finder().cuda()
+    model, rate = Finder().cuda(), 2e-3
+    if len(sys.argv) > 2:
+        model.load_state_dict(torch.load(sys.argv[2]))
+        rate = 1e-3
     pool = Pool()
-    optimizer = torch.optim.AdamW(model.parameters(), 2e-3, weight_decay=0.02)
-    schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, 2e-3, total_steps=steps, pct_start=0.1)
+    optimizer = torch.optim.AdamW(model.parameters(), rate, weight_decay=0.02)
+    schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, rate, total_steps=steps, pct_start=0.1)
     scaler, totals, start = torch.amp.GradScaler(), np.zeros(4), time.time()
     average = torch.optim.swa_utils.AveragedModel(model, multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(0.998), use_buffers=True)
     for step in range(1, steps + 1):

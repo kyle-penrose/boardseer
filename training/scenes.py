@@ -134,6 +134,57 @@ class Scenes:
             else:
                 cv2.line(scene, (x, y), (random.randint(0, SIZE), random.randint(0, SIZE)), color, random.randint(1, 8), cv2.LINE_AA)
 
+    def decoy_picture(self):
+        """The face of something flat that is not a card."""
+        kind, w, h = random.random(), random.randint(40, 150), random.randint(40, 150)
+        color = lambda: [random.randint(0, 255) for _ in range(3)]
+        if kind < 0.2:      # a photo or a screen showing one
+            room, x, y = self.rooms[random.randrange(len(self.rooms))], random.randint(0, 800), random.randint(100, 250)
+            s = random.randint(60, 220)
+            image = cv2.resize(room[y:y + s, x:x + s], (w, h), interpolation=cv2.INTER_AREA)
+        elif kind < 0.35:   # art without a card around it: posters, book covers, box lids
+            image = cv2.resize(self.art(), (w, h), interpolation=cv2.INTER_AREA)
+        elif kind < 0.5:    # wood, cloth, tile
+            t, x, y = self.textures[random.randrange(len(self.textures))], random.randint(0, 350), random.randint(0, 350)
+            image = cv2.resize(t[y:y + 160, x:x + 160], (w, h), interpolation=cv2.INTER_AREA)
+        else:
+            image = np.full((h, w, 3), color() if random.random() < 0.5 else [random.choice([15, 40, 225, 250])] * 3, np.uint8)
+            ink = color() if random.random() < 0.4 else [random.choice([20, 235])] * 3
+            if kind < 0.65:   # a printed page or a phone full of text
+                for y in range(random.randint(8, 20), h - 6, random.randint(6, 14)):
+                    cv2.line(image, (random.randint(4, 14), y), (random.randint(w // 2, w - 5), y), ink, random.randint(1, 3))
+            elif kind < 0.78:   # windows, panels, keypads
+                for x in np.linspace(0, w, random.randint(2, 5)):
+                    cv2.line(image, (int(x), 0), (int(x), h), ink, random.randint(1, 5))
+                for y in np.linspace(0, h, random.randint(2, 6)):
+                    cv2.line(image, (0, int(y)), (w, int(y)), ink, random.randint(1, 5))
+            elif kind < 0.9:    # packaging: a few blocks of colour
+                for _ in range(random.randint(1, 5)):
+                    x, y = random.randint(0, w), random.randint(0, h)
+                    cv2.rectangle(image, (x, y), (x + random.randint(5, 70), y + random.randint(5, 50)), color(), -1)
+        if random.random() < 0.5:   # a frame or bezel
+            cv2.rectangle(image, (0, 0), (w - 1, h - 1), color() if random.random() < 0.5 else [random.choice([10, 30, 240])] * 3, random.randint(2, 14))
+        return image
+
+    def decoys(self, scene, owner, h, count):
+        """Card-like shapes that are not cards, lying on the table or standing behind it."""
+        for _ in range(count):
+            image = self.decoy_picture()
+            if random.random() < 0.6:
+                spot = project(np.linalg.inv(h), np.float32([[random.uniform(0, SIZE), random.uniform(0, SIZE)]]))[0]
+                if np.abs(spot).max() > 200:
+                    continue
+                w = math.exp(random.uniform(math.log(0.35), math.log(4)))
+                half = np.float32([w, w * random.uniform(0.4, 2.2)]) / 2
+                quad = project(h, turn(np.float32([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * half, random.uniform(0, 360)) + spot)
+            else:
+                w = math.exp(random.uniform(math.log(10), math.log(200)))
+                half = np.float32([w, w * random.uniform(0.4, 2.2)]) / 2
+                quad = turn(np.float32([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * half, random.gauss(0, 12))
+                quad = np.float32(quad + [random.uniform(0, SIZE), random.uniform(0, SIZE)] + np.random.normal(0, w * 0.06, (4, 2)))
+            if quad is not None and np.abs(quad).max() < 3000:
+                self.paste(scene, owner, -1, image, np.full(image.shape[:2], 255, np.uint8), quad)
+
     def paste(self, scene, owner, index, texture, mask, quad):
         lo = np.maximum(np.floor(quad.min(0)).astype(int) - 2, 0)
         hi = np.minimum(np.ceil(quad.max(0)).astype(int) + 3, SIZE)
@@ -160,9 +211,15 @@ class Scenes:
         scene = self.background(h)
         self.clutter(scene, random.choice([0, 2, 5, 10]))
         owner = np.full((SIZE, SIZE), -1, np.int16)
+        empty = random.random() < 0.2   # often there is no card at all
+        if empty and random.random() < 0.6:
+            room, k = self.rooms[random.randrange(len(self.rooms))], random.randint(160, 420)
+            x, y = random.randint(0, 1024 - k), random.randint(40, 500 - k)
+            scene = cv2.resize(room[y:y + k, x:x + k], (SIZE, SIZE), interpolation=cv2.INTER_LINEAR)
+        self.decoys(scene, owner, h, random.choice([0, 1, 2, 4, 8]))
         sleeve = [random.randint(0, 255) for _ in range(3)] if random.random() < 0.6 else None
         quads = []
-        for spot, angle in self.layout(h):
+        for spot, angle in [] if empty else self.layout(h):
             quad = project(h, turn(CORNERS, angle) + spot)
             if quad is None or np.abs(quad).max() > 3000:
                 continue

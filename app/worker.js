@@ -13,7 +13,7 @@ async function load() {
   const files = ['finder.onnx', 'matcher.onnx', 'index.bin', 'ids.bin', 'cards.json'];
   const got = files.map(() => 0);
   const bodies = await Promise.all(files.map(async (name, i) => {
-    const response = await fetch('data/' + name);
+    const response = await fetch('data/' + name + self.location.search);
     if (!response.ok) throw new Error(`${name}: ${response.status}`);
     const reader = response.body.getReader(), parts = [];
     for (;;) {
@@ -111,50 +111,57 @@ function flatten({ pixels, width, height }, corners, out, offset) {
   }
 }
 
-// The best card, and the best score of any card with a different name.
-function lookUp(vector) {
-  const best = new Map();
-  let floor = -1;
-  for (let c = 0, i = 0; c < cards.name.length; c++) {
-    let s = 0;
-    for (let k = 0; k < dim; k++) s += vector[k] * index[i++];
-    s /= 127;
-    if (s <= floor) continue;
-    const name = cards.name[c], old = best.get(name);
-    if (!old || s > old.score) best.set(name, { score: s, card: c });
-    if (best.size > 8) {
-      let low = null;
-      for (const [k, v] of best) if (!low || v.score < low[1].score) low = [k, v];
-      best.delete(low[0]);
-      floor = low[1].score;
+const scores = [];   // reused, one list per way up
+
+// How much a vector resembles every card. Four separate sums run faster than one.
+function compare(vector, out) {
+  let best = -1;
+  for (let c = 0, i = 0; c < out.length; c++) {
+    let a = 0, b = 0, d = 0, e = 0;
+    for (let k = 0; k < dim; k += 4, i += 4) {
+      a += vector[k] * index[i];
+      b += vector[k + 1] * index[i + 1];
+      d += vector[k + 2] * index[i + 2];
+      e += vector[k + 3] * index[i + 3];
     }
+    const s = (a + b + d + e) / 127;
+    out[c] = s;
+    if (s > best) best = s;
   }
-  return [...best.values()].sort((a, b) => b.score - a.score);
+  return best;
 }
 
-const unit = v => {
-  const n = Math.hypot(...v) || 1;
-  return v.map(x => x / n);
-};
+// The best card, and its lead over any card with a different name.
+function winner(out) {
+  let card = 0, next = -Infinity;
+  for (let c = 1; c < out.length; c++) if (out[c] > out[card]) card = c;
+  for (let c = 0; c < out.length; c++) if (out[c] > next && cards.name[c] !== cards.name[card]) next = out[c];
+  return { card, score: out[card], margin: out[card] - next };
+}
 
 async function match({ track, crop, ways }) {
   const input = new Float32Array(ways.length * 3 * CW * CH);
   ways.forEach(({ corners }, i) => flatten(crop, corners, input, i * 3 * CW * CH));
   const out = (await matcher.run({ card: new ort.Tensor('float32', input, [ways.length, 3, CH, CW]) })).vector.data;
   // Each way up has its own running total. Keep the most convincing.
-  const totals = seen.get(track) ?? [0, 1, 2, 3].map(() => new Array(dim).fill(0));
+  const totals = seen.get(track) ?? [0, 1, 2, 3].map(() => ({ sum: new Float32Array(dim), scores: null }));
   let result = null;
   ways.forEach(({ way }, i) => {
-    const total = totals[way];
-    for (let k = 0; k < dim; k++) total[k] = total[k] * 0.85 + out[i * dim + k];
-    const list = lookUp(unit(total));
-    if (!result || list[0].score > result.score) {
-      const c = list[0].card;
+    const t = totals[way], look = out.subarray(i * dim, (i + 1) * dim);
+    const now = scores[i] ??= new Float32Array(cards.name.length);
+    // A look through glare or blur resembles no card much, so it counts for less.
+    const clear = Math.max(0.05, compare(look, now) - 0.4);
+    // Totalling the scores gives the same answer as comparing the total, without a second pass.
+    t.scores ??= new Float32Array(now.length);
+    for (let c = 0; c < now.length; c++) t.scores[c] = t.scores[c] * 0.9 + now[c] * clear;
+    for (let k = 0; k < dim; k++) t.sum[k] = t.sum[k] * 0.9 + look[k] * clear;
+    const size = Math.hypot(...t.sum) || 1, w = winner(t.scores);
+    if (!result || w.score / size > result.score) {
       result = {
-        score: list[0].score, margin: list[0].score - list[1].score, name: cards.names[cards.name[c]],
-        id: [...ids.subarray(c * 16, c * 16 + 16)].map(b => b.toString(16).padStart(2, '0')).join('')
+        score: w.score / size, margin: w.margin / size, name: cards.names[cards.name[w.card]],
+        id: [...ids.subarray(w.card * 16, w.card * 16 + 16)].map(b => b.toString(16).padStart(2, '0')).join('')
           .replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-'),
-        back: cards.back.includes(c),
+        back: cards.back.includes(w.card),
       };
     }
   });

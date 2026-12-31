@@ -1,6 +1,6 @@
 """Trains the network that turns a flattened card into a vector to look up.
 
-Usage: python training/train_matcher.py [steps]     writes cache/matcher.pt
+Usage: python training/train_matcher.py [steps] [weights to start from]     writes cache/matcher.pt
 
 Each step shows it clean cards and badly photographed versions of the same cards,
 and asks it to pair them up. Look-alike cards are put in the same batch on purpose.
@@ -58,6 +58,19 @@ def homography(corners):
     return torch.cat([s, torch.ones(n, 1, device="cuda")], 1).view(n, 3, 3)
 
 
+def glare(n, amount=None):
+    """Light reflecting off a card or its sleeve: spots and streaks, up to pure white."""
+    yy, xx = torch.meshgrid(torch.linspace(-1, 1, H, device="cuda"), torch.linspace(-1, 1, W, device="cuda"), indexing="ij")
+    total = torch.zeros(n, 1, H, W, device="cuda")
+    for p in (1, 0.4):
+        a, dx, dy = rand(n, 0, 6.2832), xx - rand(n, -1.1, 1.1), yy - rand(n, -1.1, 1.1)
+        along, across = dx * a.cos() + dy * a.sin(), dy * a.cos() - dx * a.sin()
+        long, thin = rand(n, 0.25, 1.6), rand(n, 0.12, 0.5)
+        spot = torch.exp(-((along / long) ** 2 + (across / thin) ** 2) ** rand(n, 0.8, 2.5))
+        total = total + spot * (rand(n, 0.2, 1.8) if amount is None else amount) * chance(n, p)
+    return total
+
+
 def photograph(clean, other, width=None):
     """What the card finder would cut out of a real picture of these cards."""
     n = len(clean)
@@ -104,8 +117,7 @@ def photograph(clean, other, width=None):
     x = x * torch.cat([1 + warm, torch.ones_like(warm), 1 - warm], 1).clamp(0.1) * rand(n, 0.4, 1.3)
     a = rand(n, 0, 6.2832)
     x = x * (1 + rand(n, 0, 0.4) * (xx * a.cos() + yy * a.sin()))
-    shine = torch.exp(-((xx - rand(n, -1.2, 1.2)) ** 2 + (yy - rand(n, -1.2, 1.2)) ** 2) / (2 * rand(n, 0.15, 0.7) ** 2))
-    x = x + shine * rand(n, 0.1, 0.8) * chance(n, 0.35)
+    x = x + glare(n) * chance(n, 0.6) * (1 + 0.15 * torch.randn(n, 3, 1, 1, device="cuda"))
     haze = rand(n, 0, 0.25)
     x = x * (1 - haze) + haze
     return (x + torch.randn_like(x) * rand(n, 0, 0.04)).clamp(0, 1)
@@ -168,11 +180,16 @@ def main():
     cards = torch.empty(packed.shape, dtype=torch.uint8, device="cuda")
     for i in range(0, len(cards), 2048):   # in pieces, to go easy on memory
         cards[i:i + 2048] = torch.from_numpy(packed[i:i + 2048].copy())
-    model, scale = Matcher().cuda(), nn.Parameter(torch.tensor(2.7, device="cuda"))
-    optimizer = torch.optim.AdamW([{"params": model.parameters()}, {"params": [scale], "weight_decay": 0}], 1.5e-3, weight_decay=0.02)
-    schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, 1.5e-3, total_steps=steps, pct_start=0.1)
+    model, scale, rate = Matcher().cuda(), nn.Parameter(torch.tensor(2.7, device="cuda")), 1.5e-3
+    if len(sys.argv) > 2:
+        model.load_state_dict(torch.load(sys.argv[2]))
+        scale.data.fill_(3.5)
+        rate = 5e-4
+    optimizer = torch.optim.AdamW([{"params": model.parameters()}, {"params": [scale], "weight_decay": 0}], rate, weight_decay=0.02)
+    schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, rate, total_steps=steps, pct_start=0.1)
     average = torch.optim.swa_utils.AveragedModel(model, multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(0.998), use_buffers=True)
-    scaler, near, total, start = torch.amp.GradScaler(), None, 0.0, time.time()
+    scaler, total, start = torch.amp.GradScaler(), 0.0, time.time()
+    near = neighbours(embed_all(model, cards), names) if len(sys.argv) > 2 else None
     for step in range(1, steps + 1):
         if step % 500 == 1 and step > 1:
             near = neighbours(embed_all(model, cards), names)
