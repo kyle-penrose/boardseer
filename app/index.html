@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Card scanner prototype</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font: 16px/1.4 system-ui, sans-serif; overflow: hidden; }
+  video, #outlines { position: fixed; inset: 0; width: 100%; height: 100%; }
+  video { object-fit: cover; }
+  #outlines { touch-action: none; }
+  #start { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 12px; padding: 24px; text-align: center; background: #000; }
+  button { font: inherit; padding: 14px 22px; }
+  #stats { position: fixed; left: 8px; top: calc(4px + env(safe-area-inset-top)); font-size: 12px; text-shadow: 0 0 3px #000; pointer-events: none; }
+  #answer { position: fixed; left: 0; right: 0; bottom: 0; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); background: #111; text-align: center; }
+  #answer h1 { font-size: 20px; margin: 0; }
+  #answer img { display: block; max-width: 100%; height: 55vh; margin: 10px auto 0; }
+  #answer button { position: absolute; right: 4px; top: 0; background: none; border: 0; color: inherit; }
+  #error { color: #ff8a80; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<video id="video" playsinline muted autoplay></video>
+<canvas id="outlines"></canvas>
+<div id="stats"></div>
+
+<div id="start">
+  <div id="progress">Loading...</div>
+  <button id="go" hidden>Start camera</button>
+  <div id="error" role="alert"></div>
+</div>
+
+<div id="answer" role="status" hidden>
+  <button id="close" aria-label="Close">✕</button>
+  <h1 id="title"></h1>
+  <img id="picture" alt="" hidden>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video'), outlines = $('outlines'), pen = outlines.getContext('2d');
+
+// How sure to be before naming a card. Measured with training/check.py.
+const SURE = { score: 0.55, margin: 0.08, looks: 2 };
+const SURE_SIDEWAYS = { score: 0.65, margin: 0.15, looks: 2 };   // a second guess has to be clearer
+const GIVE_UP = 6;        // looks without an answer before saying "Failed to Identify"
+const DETAIL = 672 * 384;  // how many pixels the finder sees
+
+let stream = null, tracks = [], nextTrack = 1, picked = null, opening = false;
+
+// ---------- The worker ----------
+
+const worker = new Worker('worker.js'), waiting = new Map();
+let nextJob = 1;
+worker.onmessage = ({ data }) => {
+  if (data.type === 'loading') {
+    $('progress').textContent = `Loading... ${data.megabytes.toFixed(0)} MB`;
+    return;
+  }
+  const { resolve, reject } = waiting.get(data.job);
+  waiting.delete(data.job);
+  data.error ? reject(new Error(data.error)) : resolve(data.result);
+};
+worker.onerror = e => { $('error').textContent = `Could not start: ${e.message || 'the scanner did not load'}`; };
+const ask = (type, data = {}, move = []) => new Promise((resolve, reject) => {
+  waiting.set(nextJob, { resolve, reject });
+  worker.postMessage({ type, job: nextJob++, ...data }, move);
+});
+
+ask('load').then(({ cards }) => {
+  $('progress').textContent = `Ready. Knows ${cards.toLocaleString()} card pictures.`;
+  $('go').hidden = false;
+}, e => { $('error').textContent = `Could not load: ${e.message}`; });
+
+// ---------- Camera ----------
+
+async function openCamera() {
+  if (opening) return;
+  opening = true;
+  $('error').textContent = '';
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('this browser gives no camera access here');
+    stream?.getTracks().forEach(t => t.stop());
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false, video: { facingMode: 'environment', width: { ideal: 3840 }, height: { ideal: 2160 } },
+    });
+    video.srcObject = stream;
+    await video.play();
+    $('start').hidden = true;
+    if (!running) run();
+  } catch (e) {
+    $('start').hidden = false;
+    $('error').textContent = e.name === 'NotAllowedError'
+      ? 'Camera permission was denied. Allow it in the browser settings, then try again.'
+      : `Could not open the camera: ${e.message}`;
+  } finally {
+    opening = false;
+  }
+}
+$('go').onclick = openCamera;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !stream) return;
+  setTimeout(() => {
+    const t = stream.getVideoTracks()[0];
+    if (t.readyState === 'ended' || t.muted) openCamera();
+    else if (video.paused) video.play().catch(() => {});
+  }, 1000);
+});
+
+// ---------- The loop: find cards, then look closer at one or two ----------
+
+const canvas = () => {
+  const c = document.createElement('canvas');
+  return { c, x: c.getContext('2d', { willReadFrequently: false }) };
+};
+const full = canvas(), half = canvas(), small = canvas(), close = canvas();
+
+function put(target, source, width, height, ...from) {
+  if (target.c.width !== width || target.c.height !== height) { target.c.width = width; target.c.height = height; }
+  target.x.imageSmoothingQuality = 'high';
+  target.x.drawImage(source, ...(from.length ? from : [0, 0, source.videoWidth || source.width, source.videoHeight || source.height]), 0, 0, width, height);
+}
+
+let running = false;
+async function run() {
+  running = true;
+  let shown = performance.now(), cycle = 0;
+  for (;;) {
+    if (document.hidden || video.readyState < 2 || !video.videoWidth) {
+      await new Promise(r => setTimeout(r, 200));
+      continue;
+    }
+    try {
+      const vw = video.videoWidth, vh = video.videoHeight;
+      const shrink = Math.sqrt(DETAIL / (vw * vh));   // same shape as the video, in steps of 32
+      const w = Math.round(vw * shrink / 32) * 32, h = Math.round(vh * shrink / 32) * 32;
+      put(full, video, vw, vh);
+      put(half, full.c, w * 2, h * 2);   // halving in steps keeps small cards from shimmering
+      put(small, half.c, w, h);
+      const pixels = small.x.getImageData(0, 0, w, h).data;
+      let t = performance.now();
+      const { found } = await ask('find', { pixels, width: w, height: h }, [pixels.buffer]);
+      const findTime = performance.now() - t;
+      follow(found.map(f => ({ ...f, corners: f.corners.map(([x, y]) => [x * vw / w, y * vh / h]) })));
+      draw();
+      t = performance.now();
+      const turn = tracks.filter(k => !k.missed).sort((a, b) => urgency(b) - urgency(a)).slice(0, 2);
+      for (const k of turn) await look(k);
+      draw();
+      const now = performance.now();
+      cycle = cycle ? cycle * 0.8 + (now - shown) * 0.2 : now - shown;
+      shown = now;
+      $('stats').textContent = `${vw}x${vh}  ${(1000 / cycle).toFixed(1)}/s  find ${findTime.toFixed(0)} ms  match ${turn.length ? ((now - t) / turn.length).toFixed(0) : 0} ms  cards ${tracks.length}`;
+      await new Promise(requestAnimationFrame);
+    } catch (e) {
+      $('stats').textContent = `Error: ${e.message}`;
+      await new Promise(r => setTimeout(r, 500));
+    }
+  }
+}
+
+const urgency = k => (k === picked ? 100 : 0) + (k.state === 'success' ? 0 : 50 / (1 + k.looks)) + (performance.now() - k.lookedAt) / 1000;
+
+const middle = c => [c.reduce((t, p) => t + p[0], 0) / 4, c.reduce((t, p) => t + p[1], 0) / 4];
+const reach = c => Math.sqrt(Math.abs(c.reduce((t, p, i) => t + p[0] * c[(i + 1) % 4][1] - c[(i + 1) % 4][0] * p[1], 0)) / 2);
+
+// Tie this picture's cards to the ones already being followed.
+function follow(found) {
+  const pairs = [];
+  tracks.forEach(k => found.forEach(f => {
+    const a = middle(k.corners), b = middle(f.corners), size = reach(k.corners), ratio = reach(f.corners) / size;
+    const d = Math.hypot(a[0] - b[0], a[1] - b[1]) / size;
+    if (d < 0.6 && ratio > 0.6 && ratio < 1.6) pairs.push({ k, f, d });
+  }));
+  pairs.sort((a, b) => a.d - b.d);
+  const used = new Set();
+  for (const { k, f, d } of pairs) {
+    if (used.has(k) || used.has(f)) continue;
+    used.add(k).add(f);
+    // The finder may start from a different corner each time. Line it up with last time.
+    let best = null;
+    for (let s = 0; s < 4; s++) {
+      const c = k.corners.map((_, i) => f.corners[(i + s) % 4]);
+      const far = c.reduce((t, p, i) => t + Math.hypot(p[0] - k.corners[i][0], p[1] - k.corners[i][1]), 0);
+      if (!best || far < best.far) best = { far, c, s };
+    }
+    // Small wobbles are smoothed away; real movement is followed at once.
+    const a = Math.min(1, 0.35 + d * 6);
+    k.exact = best.c;
+    k.corners = k.corners.map((p, i) => [p[0] + (best.c[i][0] - p[0]) * a, p[1] + (best.c[i][1] - p[1]) * a]);
+    k.turn = k.turn.map((v, i) => v * 0.8 + f.turn[(i - best.s + 4) % 4]);
+    k.missed = 0;
+    k.hits++;
+  }
+  for (const k of tracks) if (!used.has(k)) k.missed++;
+  for (const k of tracks) if (k.missed > 4) ask('forget', { track: k.id });
+  tracks = tracks.filter(k => k.missed <= 4 && !(k.hits < 2 && k.missed));
+  for (const f of found) {
+    if (!used.has(f)) {
+      tracks.push({ id: nextTrack++, corners: f.corners, exact: f.corners, turn: f.turn, missed: 0, hits: 1, looks: 0, lookedAt: 0, state: 'scanning', card: null });
+    }
+  }
+}
+
+// Cut one card out of the full-size picture and ask what it is.
+async function look(k) {
+  const xs = k.exact.map(p => p[0]), ys = k.exact.map(p => p[1]);
+  const x = Math.max(0, Math.floor(Math.min(...xs)) - 4), y = Math.max(0, Math.floor(Math.min(...ys)) - 4);
+  const w = Math.min(full.c.width, Math.ceil(Math.max(...xs)) + 4) - x, h = Math.min(full.c.height, Math.ceil(Math.max(...ys)) + 4) - y;
+  if (w < 8 || h < 8) return;
+  const scale = Math.min(1, 360 / Math.max(w, h)), cw = Math.round(w * scale), ch = Math.round(h * scale);
+  put(close, full.c, cw, ch, x, y, w, h);
+  const pixels = close.x.getImageData(0, 0, cw, ch).data;
+  const corners = k.exact.map(p => [(p[0] - x) * cw / w, (p[1] - y) * ch / h]);
+  // The finder can mix up top and bottom, so always try both. If that gets nowhere,
+  // every other look tries the card sideways.
+  const sideways = k.state !== 'success' && k.looks >= 3 && k.looks % 2;
+  const top = k.turn.indexOf(Math.max(...k.turn)) + (sideways ? 1 : 0);
+  const ways = [top % 4, (top + 2) % 4].map(way => ({ way, corners: corners.map((_, i) => corners[(i + way) % 4]) }));
+  const r = await ask('match', { track: k.id, crop: { pixels, width: cw, height: ch }, ways }, [pixels.buffer]);
+  k.looks++;
+  k.lookedAt = performance.now();
+  const need = sideways ? SURE_SIDEWAYS : SURE;
+  if (k.looks >= need.looks && r.score > need.score && r.margin > need.margin) {
+    k.state = 'success';
+    k.card = r;
+  } else if (k.state !== 'success' && k.looks >= GIVE_UP) {
+    k.state = 'failed';
+  }
+  if (k === picked) showAnswer();
+}
+
+// ---------- Drawing and tapping ----------
+
+// The video fills the screen, so part of it is cropped off.
+function toScreen() {
+  const s = Math.max(innerWidth / video.videoWidth, innerHeight / video.videoHeight);
+  return { s, x: (innerWidth - video.videoWidth * s) / 2, y: (innerHeight - video.videoHeight * s) / 2 };
+}
+
+function draw() {
+  const d = devicePixelRatio, v = toScreen();
+  if (outlines.width !== Math.round(innerWidth * d) || outlines.height !== Math.round(innerHeight * d)) {
+    outlines.width = Math.round(innerWidth * d);
+    outlines.height = Math.round(innerHeight * d);
+  }
+  pen.setTransform(1, 0, 0, 1, 0, 0);
+  pen.clearRect(0, 0, outlines.width, outlines.height);
+  pen.setTransform(d * v.s, 0, 0, d * v.s, d * v.x, d * v.y);
+  pen.lineJoin = 'round';
+  for (const k of tracks) {
+    if (k.hits < 2) continue;
+    pen.beginPath();
+    k.corners.forEach(p => pen.lineTo(...p));
+    pen.closePath();
+    pen.lineWidth = (k === picked ? 5 : 3) / v.s;
+    pen.strokeStyle = { success: '#4caf50', scanning: '#ffffff', failed: '#ff7043' }[k.state];
+    pen.stroke();
+  }
+}
+
+outlines.onclick = e => {
+  const v = toScreen(), x = (e.clientX - v.x) / v.s, y = (e.clientY - v.y) / v.s;
+  let best = null;
+  for (const k of tracks) {
+    if (k.hits < 2) continue;
+    const m = middle(k.corners), d = Math.hypot(m[0] - x, m[1] - y);
+    // Inside the card, or close enough for a finger on a small one.
+    if (d < Math.max(reach(k.corners) * 0.75, 28 / v.s) && (!best || d < best.d)) best = { k, d };
+  }
+  picked = best?.k ?? null;
+  showAnswer();
+  draw();
+};
+$('close').onclick = () => { picked = null; showAnswer(); draw(); };
+
+function showAnswer() {
+  $('answer').hidden = !picked;
+  if (!picked) return;
+  const card = picked.state === 'success' ? picked.card : null;
+  $('title').textContent = card ? card.name : picked.state === 'failed' ? 'Failed to Identify' : 'Scanning...';
+  $('picture').hidden = !card;
+  if (card) {
+    const url = `https://cards.scryfall.io/display/${card.back ? 'back' : 'front'}/${card.id[0]}/${card.id[1]}/${card.id}.webp`;
+    if ($('picture').src !== url) $('picture').src = url;
+    $('picture').alt = card.name;
+  }
+}
+</script>
+</body>
+</html>
