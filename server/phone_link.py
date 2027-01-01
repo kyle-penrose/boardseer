@@ -15,7 +15,7 @@ PRIVATE = Path(__file__).resolve().parent.parent / "private"   # ignored by Git
 if __name__ == "__main__":
     key = json.loads((PRIVATE / "keys.json").read_text())["phone"]
     picture = PRIVATE / "phone-link.png"
-    segno.make(f"https://kyle-penrose.github.io/boardseer/app/#train={key}").save(str(picture), scale=12, border=4)
+    segno.make(f"https://boardseer.app/app/#train={key}").save(str(picture), scale=12, border=4)
     print(f"Saved {picture}")
     if "NO_OPEN" not in os.environ:
         os.startfile(picture)

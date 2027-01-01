@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-PORT, HERE = 8781, "https://kyle-penrose.github.io"
+PORT, HERE = 8781, "https://boardseer.app"
 PHONE, PC = "p" * 40, "c" * 40
 PICTURE = b'{"kind": "auto"}\n\xff\xd8\xff' + os.urandom(50_000)
 

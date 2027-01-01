@@ -19,7 +19,7 @@ from pathlib import Path
 
 FOLDER = Path(os.environ.get("FOLDER", "/data"))
 PHONE_KEY, PC_KEY = os.environ["PHONE_KEY"], os.environ["PC_KEY"]
-ORIGIN = os.environ.get("ORIGIN", "https://kyle-penrose.github.io")
+ORIGIN = os.environ.get("ORIGIN", "https://boardseer.app")
 MOST_EACH = int(os.environ.get("MOST_EACH", 8_000_000))
 MOST_TOTAL = int(os.environ.get("MOST_TOTAL", 2_700_000_000))
 ID = re.compile(r"/pictures/([0-9a-z-]{8,64})")
