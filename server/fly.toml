@@ -1,0 +1,27 @@
+# The training picture server. It sleeps when unused.
+# Deploy from this folder: flyctl deploy --ha=false
+# PHONE_KEY and PC_KEY are Fly secrets; the PC's copy is in private/keys.json, which Git ignores.
+app = "scrycam-training"
+primary_region = "sjc"
+
+[build]
+
+[[mounts]]
+  source = "pictures"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [http_service.concurrency]
+    type = "requests"
+    hard_limit = 12
+    soft_limit = 8
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

@@ -15,7 +15,15 @@
   #answer { position: fixed; left: 0; right: 0; bottom: 0; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); background: #111; text-align: center; }
   #answer h1 { font-size: 20px; margin: 0; }
   #answer img { display: block; max-width: 100%; height: 55vh; margin: 10px auto 0; }
-  #answer button { position: absolute; right: 4px; top: 0; background: none; border: 0; color: inherit; }
+  #answer #close { position: absolute; right: 4px; top: 0; background: none; border: 0; color: inherit; }
+  #answer.naming { bottom: auto; top: 0; padding-top: calc(12px + env(safe-area-inset-top)); }   /* clear of the keyboard */
+  #answer.naming #close { top: env(safe-area-inset-top); }
+  #report { margin-top: 10px; }
+  #training { position: fixed; left: 8px; top: calc(26px + env(safe-area-inset-top)); padding: 8px 12px; font-size: 14px; color: #fff; background: #000a; border: 1px solid #fff8; border-radius: 6px; }
+  #training[aria-pressed=true] { background: #b71c1c; }
+  #search { font: inherit; width: 100%; box-sizing: border-box; margin: 10px 0 4px; padding: 10px; }
+  #names button { display: block; width: 100%; margin-top: 4px; padding: 10px; }
+  #skip { margin-top: 10px; }
   #error { color: #ff8a80; }
   [hidden] { display: none !important; }
 </style>
@@ -24,6 +32,7 @@
 <video id="video" playsinline muted autoplay></video>
 <canvas id="outlines"></canvas>
 <div id="stats"></div>
+<button id="training" aria-pressed="false" hidden></button>
 
 <div id="start">
   <div id="progress">Loading...</div>
@@ -35,6 +44,16 @@
   <button id="close" aria-label="Close">✕</button>
   <h1 id="title"></h1>
   <img id="picture" alt="" hidden>
+  <div id="report" hidden>
+    <button id="wrong">Wrong card</button>
+    <button id="notcard">Not a card</button>
+    <button id="missed">Missed a card</button>
+  </div>
+  <div id="naming" hidden>
+    <input id="search" aria-label="Card name" placeholder="Type the right name" autocomplete="off" autocorrect="off" spellcheck="false">
+    <div id="names"></div>
+    <button id="skip">Skip the name</button>
+  </div>
 </div>
 
 <script>
@@ -50,12 +69,14 @@ const SHOW = 0.5, HIDE = 0.35, SEEN = 3;
 const GIVE_UP = 6;        // looks without an answer before saying "Failed to Identify"
 const DETAIL = 672 * 384;  // how many pixels the finder sees
 
+// Raise this number whenever anything in app/ changes, so phones don't mix old and new files.
+const VERSION = 3;
+
 let stream = null, tracks = [], nextTrack = 1, picked = null, opening = false;
 
 // ---------- The worker ----------
 
-// Raise this number whenever anything in app/ changes, so phones don't mix old and new files.
-const worker = new Worker('worker.js?v=2'), waiting = new Map();
+const worker = new Worker('worker.js?v=' + VERSION), waiting = new Map();
 let nextJob = 1;
 worker.onmessage = ({ data }) => {
   if (data.type === 'loading') {
@@ -118,7 +139,9 @@ const canvas = () => {
   const c = document.createElement('canvas');
   return { c, x: c.getContext('2d', { willReadFrequently: false }) };
 };
-const full = canvas(), half = canvas(), small = canvas(), close = canvas();
+// `full` is always the picture the outlines were found in. `next` is the one being worked on.
+let full = canvas(), next = canvas();
+const half = canvas(), small = canvas(), close = canvas();
 
 function put(target, source, width, height, ...from) {
   if (target.c.width !== width || target.c.height !== height) { target.c.width = width; target.c.height = height; }
@@ -139,19 +162,21 @@ async function run() {
       const vw = video.videoWidth, vh = video.videoHeight;
       const shrink = Math.sqrt(DETAIL / (vw * vh));   // same shape as the video, in steps of 32
       const w = Math.round(vw * shrink / 32) * 32, h = Math.round(vh * shrink / 32) * 32;
-      put(full, video, vw, vh);
-      put(half, full.c, w * 2, h * 2);   // halving in steps keeps small cards from shimmering
+      put(next, video, vw, vh);
+      put(half, next.c, w * 2, h * 2);   // halving in steps keeps small cards from shimmering
       put(small, half.c, w, h);
       const pixels = small.x.getImageData(0, 0, w, h).data;
       let t = performance.now();
       const { found } = await ask('find', { pixels, width: w, height: h }, [pixels.buffer]);
       const findTime = performance.now() - t;
+      [full, next] = [next, full];
       follow(found.map(f => ({ ...f, corners: f.corners.map(([x, y]) => [x * vw / w, y * vh / h]) })));
       draw();
       t = performance.now();
       const turn = tracks.filter(k => k.shown && !k.missed).sort((a, b) => urgency(b) - urgency(a)).slice(0, 2);
       for (const k of turn) await look(k);
       draw();
+      autosave();
       const now = performance.now();
       cycle = cycle ? cycle * 0.8 + (now - shown) * 0.2 : now - shown;
       shown = now;
@@ -275,15 +300,29 @@ outlines.onclick = e => {
     // Inside the card, or close enough for a finger on a small one.
     if (d < Math.max(reach(k.corners) * 0.75, 28 / v.s) && (!best || d < best.d)) best = { k, d };
   }
+  const open = !$('answer').hidden;
+  endReport();
   picked = best?.k ?? null;
+  // In training mode, tapping a bare spot offers to report a missed card.
+  if (training && (picked || !open)) startReport([x, y]);
   showAnswer();
   draw();
 };
-$('close').onclick = () => { picked = null; showAnswer(); draw(); };
+$('close').onclick = () => { endReport(); picked = null; showAnswer(); draw(); };
 
 function showAnswer() {
-  $('answer').hidden = !picked;
-  if (!picked) return;
+  const naming = !!report?.naming;
+  $('answer').hidden = !picked && !report;
+  $('answer').classList.toggle('naming', naming);
+  $('report').hidden = !report || naming;
+  $('wrong').hidden = $('notcard').hidden = !picked;
+  $('missed').hidden = !!picked;
+  $('naming').hidden = !naming;
+  if (naming || !picked) {
+    $('title').textContent = naming ? 'Which card is it?' : 'No outline here';
+    $('picture').hidden = true;
+    return;
+  }
   const card = picked.state === 'success' ? picked.card : null;
   $('title').textContent = card ? card.name : picked.state === 'failed' ? 'Failed to Identify' : 'Scanning...';
   $('picture').hidden = !card;
@@ -293,6 +332,193 @@ function showAnswer() {
     $('picture').alt = card.name;
   }
 }
+
+// ---------- Training mode: save pictures and corrections to learn from ----------
+
+// Only for phones that opened the private link, which carries the key. Pictures go to
+// this one server, so a link from someone else can't send them anywhere different.
+const SERVER = 'https://scrycam-training.fly.dev';
+const AUTO = { gap: 30e3, sureGap: 90e3, most: 60 };   // pictures saved without a tap
+const WAITING_MOST = 150;                              // stop those if uploads get this far behind
+
+const link = location.hash.match(/^#train=([\w-]{32,})$/);
+if (link) {
+  localStorage.trainingKey = link[1];
+  localStorage.training = 'on';
+  history.replaceState(null, '', location.pathname + location.search);
+}
+addEventListener('hashchange', () => location.reload());   // the link was opened in a page that was already open
+let training = !!localStorage.trainingKey && localStorage.training === 'on';
+let report = null;       // the mistake being reported: { picture, about, track, naming }
+let waitingCount = 0, problem = '', note = '', noteTimer = 0, sending = false, autoCount = 0, autoLast = performance.now();
+const session = Date.now().toString(36);
+
+function showTraining() {
+  $('training').hidden = !localStorage.trainingKey;
+  $('training').setAttribute('aria-pressed', training);
+  $('training').textContent = [note || (training ? 'Training: saving pictures' : 'Training: off'),
+    waitingCount && `${waitingCount} to send`, problem].filter(Boolean).join(' · ');
+}
+$('training').onclick = () => {
+  training = !training;
+  localStorage.training = training ? 'on' : 'off';
+  if (!training) { report = null; showAnswer(); }
+  autoLast = performance.now();
+  showTraining();
+};
+function say(text) {
+  note = text;
+  showTraining();
+  clearTimeout(noteTimer);
+  noteTimer = setTimeout(() => { note = ''; showTraining(); }, 2000);
+}
+
+// The picture the outlines were found in, and everything the scanner thought about it.
+function capture() {
+  const source = full.c, round = v => Math.round(v * 1000) / 1000;
+  return {
+    picture: new Promise(resolve => source.toBlob(resolve, 'image/jpeg', 0.85)),
+    about: {
+      version: VERSION, session, when: new Date().toISOString(), width: source.width, height: source.height,
+      tracks: tracks.filter(k => !k.missed || k === picked).map(k => ({
+        id: k.id, missed: k.missed, corners: k.exact.map(p => p.map(Math.round)), sure: round(k.sure), shown: k.shown, hits: k.hits,
+        looks: k.looks, state: k.state, turn: k.turn.indexOf(Math.max(...k.turn)),
+        card: k.card && { name: k.card.name, id: k.card.id, back: k.card.back, way: k.card.way, score: round(k.card.score), margin: round(k.card.margin) },
+      })),
+    },
+  };
+}
+
+function startReport(at) {
+  report = { ...capture(), at: at.map(Math.round), track: picked };
+  report.guesses = picked ? ask('guesses', { track: picked.id, count: 6 }).catch(() => []) : Promise.resolve([]);
+}
+function sendReport(type, name = null) {
+  const { picture, about, at, track } = report;
+  report = null;
+  picked = null;
+  keep(picture, { kind: 'mistake', ...about, mistake: { type, at, track: track?.id ?? null, name } });
+  showAnswer();
+  draw();
+}
+// Closing the sheet while picking a name still counts as "wrong", just without the name.
+function endReport() {
+  if (report?.naming) sendReport('wrong');
+  report = null;
+}
+
+$('notcard').onclick = () => sendReport('not a card');
+$('missed').onclick = () => sendReport('missed');
+$('skip').onclick = () => sendReport('wrong');
+$('wrong').onclick = async () => {
+  const mine = report, wrongName = picked.state === 'success' ? picked.card.name : null;
+  mine.naming = true;
+  $('search').value = '';
+  $('names').replaceChildren();
+  showAnswer();
+  mine.guesses = (await mine.guesses).filter(n => n !== wrongName).slice(0, 5);
+  if (report === mine && !$('search').value) offer(mine.guesses);
+};
+function offer(names) {
+  $('names').replaceChildren(...names.map(name => {
+    const b = document.createElement('button');
+    b.textContent = name;
+    b.onclick = () => sendReport('wrong', name);
+    return b;
+  }));
+}
+$('search').oninput = async () => {
+  const text = $('search').value, mine = report;
+  const names = text.trim() ? await ask('search', { text, count: 5 }) : await mine.guesses;
+  if (report === mine && $('search').value === text) offer(names);
+};
+
+// Now and then, save a picture without being asked. Sooner if the scanner is unsure about something.
+function autosave() {
+  if (!training || report || autoCount >= AUTO.most || waitingCount >= WAITING_MOST) return;
+  const wait = performance.now() - autoLast;
+  const unsure = tracks.some(k => !k.missed && k.hits >= SEEN && (k.state === 'failed' || (k.sure > 0.3 && k.sure < 0.6)));
+  if (wait < (unsure ? AUTO.gap : AUTO.sureGap)) return;
+  autoLast = performance.now();
+  autoCount++;
+  const { picture, about } = capture();
+  keep(picture, { kind: 'auto', ...about }, true);
+}
+
+// Pictures wait in the phone's storage until the server has them.
+const store = new Promise((resolve, reject) => {
+  const r = indexedDB.open('training', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('pictures');
+  r.onsuccess = () => resolve(r.result);
+  r.onerror = () => reject(r.error);
+});
+store.catch(() => {});   // reported when it is used
+async function stored(mode, job) {
+  const t = (await store).transaction('pictures', mode), r = job(t.objectStore('pictures'));
+  return new Promise((resolve, reject) => {
+    t.oncomplete = () => resolve(r.result);
+    t.onerror = t.onabort = () => reject(t.error);
+  });
+}
+async function count() {
+  waitingCount = await stored('readonly', s => s.count());
+  showTraining();
+}
+
+async function keep(picture, about, quiet) {
+  try {
+    const jpeg = await picture;
+    if (!jpeg) throw new Error('no picture');
+    const body = await new Blob([JSON.stringify(about), '\n', jpeg]).arrayBuffer();
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    await stored('readwrite', s => s.put(body, id));
+    if (!quiet) say('Saved');
+    await count();
+    send();
+  } catch (e) {
+    problem = `not saved: ${e.message}`;
+    showTraining();
+  }
+}
+
+async function send() {
+  if (sending || !localStorage.trainingKey) return;
+  sending = true;
+  let wait = 5e3;
+  try {
+    for (;;) {
+      const [id] = await stored('readonly', s => s.getAllKeys(null, 1));
+      if (!id) break;
+      const body = await stored('readonly', s => s.get(id));
+      let status = 0;
+      try {
+        status = (await fetch(`${SERVER}/pictures/${id}`, {
+          method: 'POST', body, signal: AbortSignal.timeout(120e3),
+          headers: { Authorization: `Bearer ${localStorage.trainingKey}`, 'Content-Type': 'application/octet-stream' },
+        })).status;
+      } catch {}
+      if (status === 201 || status === 400 || status === 413) {   // the last two would never be accepted
+        await stored('readwrite', s => s.delete(id));
+        problem = status === 201 ? '' : 'a picture was refused';
+        wait = 5e3;
+        await count();
+      } else {
+        problem = { 0: 'no connection', 401: 'key refused', 507: 'server full' }[status] ?? `server error ${status}`;
+        showTraining();
+        await new Promise(r => { setTimeout(r, wait); addEventListener('online', r, { once: true }); });
+        wait = Math.min(wait * 2, 120e3);
+      }
+    }
+  } catch (e) {
+    problem = `storage: ${e.message}`;
+    showTraining();
+  } finally {
+    sending = false;
+  }
+}
+
+showTraining();
+if (localStorage.trainingKey) count().then(send, () => {});
 </script>
 </body>
 </html>

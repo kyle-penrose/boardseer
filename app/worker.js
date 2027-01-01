@@ -161,7 +161,7 @@ async function match({ track, crop, ways }) {
         score: w.score / size, margin: w.margin / size, name: cards.names[cards.name[w.card]],
         id: [...ids.subarray(w.card * 16, w.card * 16 + 16)].map(b => b.toString(16).padStart(2, '0')).join('')
           .replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-'),
-        back: cards.back.includes(w.card),
+        back: cards.back.includes(w.card), way,
       };
     }
   });
@@ -169,7 +169,37 @@ async function match({ track, crop, ways }) {
   return result;
 }
 
-const jobs = { load, find, match, forget: ({ track }) => { seen.delete(track); } };
+// ---------- For training mode: what else could this card be? ----------
+
+// The names that resemble a card most, best first.
+function guesses({ track, count }) {
+  const best = new Map();   // name number -> its best score
+  for (const t of seen.get(track) ?? []) {
+    if (!t.scores) continue;
+    const size = Math.hypot(...t.sum) || 1;
+    for (let c = 0; c < t.scores.length; c++) {
+      const s = t.scores[c] / size, n = cards.name[c];
+      if (s > (best.get(n) ?? -1)) best.set(n, s);
+    }
+  }
+  return [...best].sort((a, b) => b[1] - a[1]).slice(0, count).map(([n]) => cards.names[n]);
+}
+
+// Names containing what was typed, ignoring case, accents and punctuation.
+const plain = text => text.normalize('NFD').toLowerCase().replace(/[^a-z0-9 ]/g, '');
+let plainNames = null;
+function search({ text, count }) {
+  const wanted = plain(text).trim(), found = [];
+  if (!wanted) return [];
+  plainNames ??= cards.names.map(plain);
+  plainNames.forEach((name, i) => {
+    const at = name.indexOf(wanted);
+    if (at >= 0) found.push([at === 0 ? 0 : name[at - 1] === ' ' ? 1 : 2, name.length, cards.names[i]]);
+  });
+  return found.sort((a, b) => a[0] - b[0] || a[1] - b[1]).slice(0, count).map(f => f[2]);
+}
+
+const jobs = { load, find, match, guesses, search, forget: ({ track }) => { seen.delete(track); } };
 
 onmessage = async ({ data }) => {
   try {
