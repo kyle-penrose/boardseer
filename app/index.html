@@ -69,9 +69,13 @@ const SURE_SIDEWAYS = { score: 0.65, margin: 0.15, looks: 2 };   // a second gue
 const SHOW = 0.5, HIDE = 0.35, SEEN = 3;
 const GIVE_UP = 6;        // looks without an answer before saying "Failed to Identify"
 const DETAIL = 672 * 384;  // how many pixels the finder sees
+// Every other scan looks closer at one part of the picture, for cards that are far away.
+const CLOSER = 1.8;       // times the detail. The four parts overlap, so no far card falls between them
+const STALE = 16;         // scans an outline may go without being seen again, whatever the reason
+const SEEN_CLOSE = 2;     // closer scans come round less often, so fewer are needed to show an outline
 
 // Raise this number whenever anything in app/ changes, so phones don't mix old and new files.
-const VERSION = 5;
+const VERSION = 6;
 
 let stream = null, tracks = [], nextTrack = 1, picked = null, opening = false;
 
@@ -142,7 +146,7 @@ const canvas = () => {
 };
 // `full` is always the picture the outlines were found in. `next` is the one being worked on.
 let full = canvas(), next = canvas();
-const half = canvas(), small = canvas(), close = canvas();
+const half = canvas(), small = canvas(), close = canvas(), middling = canvas(), tiny = canvas();
 
 function put(target, source, width, height, ...from) {
   if (target.c.width !== width || target.c.height !== height) { target.c.width = width; target.c.height = height; }
@@ -153,7 +157,7 @@ function put(target, source, width, height, ...from) {
 let running = false;
 async function run() {
   running = true;
-  let shown = performance.now(), cycle = 0;
+  let shown = performance.now(), cycle = 0, whole = 0;   // whole: ordinary scans in a row
   for (;;) {
     if (document.hidden || video.readyState < 2 || !video.videoWidth) {
       await new Promise(r => setTimeout(r, 200));
@@ -164,17 +168,24 @@ async function run() {
       const shrink = Math.sqrt(DETAIL / (vw * vh));   // same shape as the video, in steps of 32
       const w = Math.round(vw * shrink / 32) * 32, h = Math.round(vh * shrink / 32) * 32;
       put(next, video, vw, vh);
-      put(half, next.c, w * 2, h * 2);   // halving in steps keeps small cards from shimmering
+      // Ordinary and closer scans take turns, but a new near card gets confirmed first.
+      const waiting = tracks.some(k => !k.far && !k.missed && k.hits < SEEN && k.sure > SHOW);
+      const closer = whole >= (waiting ? SEEN : 1);
+      whole = closer ? 0 : whole + 1;
+      const part = closer ? choosePart(vw, vh) : { x: 0, y: 0, w: vw, h: vh, whole: true };
+      put(half, next.c, w * 2, h * 2, part.x, part.y, part.w, part.h);   // halving in steps keeps small cards from shimmering
       put(small, half.c, w, h);
+      const moved = movement(next.c);
       const pixels = small.x.getImageData(0, 0, w, h).data;
       let t = performance.now();
       const { found } = await ask('find', { pixels, width: w, height: h }, [pixels.buffer]);
       const findTime = performance.now() - t;
       [full, next] = [next, full];
-      follow(found.map(f => ({ ...f, corners: f.corners.map(([x, y]) => [x * vw / w, y * vh / h]) })));
+      for (const k of tracks) for (const c of [k.corners, k.exact]) for (const p of c) { p[0] += moved.x; p[1] += moved.y; }
+      follow(found.map(f => ({ ...f, corners: f.corners.map(([x, y]) => [part.x + x * part.w / w, part.y + y * part.h / h]) })), part, vw, vh);
       draw();
       t = performance.now();
-      const turn = tracks.filter(k => k.shown && !k.missed).sort((a, b) => urgency(b) - urgency(a)).slice(0, 2);
+      const turn = tracks.filter(k => k.shown && k.fresh).sort((a, b) => urgency(b) - urgency(a)).slice(0, 2);
       for (const k of turn) await look(k);
       draw();
       autosave();
@@ -192,11 +203,77 @@ async function run() {
 
 const urgency = k => (k === picked ? 100 : 0) + (k.state === 'success' ? 0 : 50 / (1 + k.looks)) + (performance.now() - k.lookedAt) / 1000;
 
+const inside = ([x, y], w, h) => x >= 0 && y >= 0 && x <= w && y <= h;
 const middle = c => [c.reduce((t, p) => t + p[0], 0) / 4, c.reduce((t, p) => t + p[1], 0) / 4];
 const reach = c => Math.sqrt(Math.abs(c.reduce((t, p, i) => t + p[0] * c[(i + 1) % 4][1] - c[(i + 1) % 4][0] * p[1], 0)) / 2);
 
+// ---------- Looking closer ----------
+
+const visits = [0, 0, 0, 0];   // scans since each part was last looked at
+function parts(vw, vh) {
+  const w = vw / CLOSER, h = vh / CLOSER;
+  return [0, 1, 2, 3].map(i => ({ i, x: (i & 1) * (vw - w), y: (i >> 1) * (vh - h), w, h }));
+}
+const holds = (part, k) => k.corners.every(([x, y]) => x >= part.x && y >= part.y && x <= part.x + part.w && y <= part.y + part.h);
+
+// Every part gets its turn, but parts with far cards to keep up with come round sooner.
+function choosePart(vw, vh) {
+  let best = null;
+  for (const part of parts(vw, vh)) {
+    const far = tracks.filter(k => k.far && holds(part, k));
+    const need = ++visits[part.i] + (far.length ? 2 : 0) + (far.some(k => k.hits < SEEN_CLOSE) ? 3 : 0);
+    if (!best || need > best.need) best = { part, need };
+  }
+  visits[best.part.i] = 0;
+  return best.part;
+}
+
+// How far the whole picture moved since the last scan, from a tiny grey copy. Keeps outlines
+// on cards that this scan doesn't look at.
+const REACH = 10;   // the furthest it looks, in tiny pixels
+let before = null;
+function movement(source) {
+  const shrink = 96 / Math.min(source.width, source.height);
+  const w = Math.round(source.width * shrink), h = Math.round(source.height * shrink);
+  put(middling, source, w * 4, h * 4);
+  put(tiny, middling.c, w, h);
+  const data = tiny.x.getImageData(0, 0, w, h).data, now = new Float32Array(w * h);
+  let sum = 0;
+  for (let i = 0; i < now.length; i++) sum += now[i] = data[i * 4] + 2 * data[i * 4 + 1] + data[i * 4 + 2];
+  for (let i = 0; i < now.length; i++) now[i] -= sum / now.length;
+  const old = before;
+  before = now;
+  if (!old || old.length !== now.length) return { x: 0, y: 0 };
+  const differ = (dx, dy, step) => {
+    let t = 0;
+    for (let y = REACH; y < h - REACH; y += step) for (let x = REACH; x < w - REACH; x += step) {
+      t += Math.abs(now[(y + dy) * w + x + dx] - old[y * w + x]);
+    }
+    return t;
+  };
+  let best = { dx: 0, dy: 0, t: differ(0, 0, 3) };
+  for (let dy = -REACH; dy <= REACH; dy++) for (let dx = -REACH; dx <= REACH; dx++) {
+    const t = differ(dx, dy, 3);
+    if (t < best.t) best = { dx, dy, t };
+  }
+  const { dx, dy } = best;
+  if (Math.abs(dx) === REACH || Math.abs(dy) === REACH) return { x: 0, y: 0 };   // moved too far to tell
+  // Between whole pixels: where the two sides of the dip balance.
+  const at = differ(dx, dy, 1), side = (a, b) => (a + b - 2 * at > 0 ? Math.max(-0.5, Math.min(0.5, (a - b) / (2 * Math.max(a, b) - 2 * at))) : 0);
+  return {
+    x: (dx + side(differ(dx - 1, dy, 1), differ(dx + 1, dy, 1))) / shrink,
+    y: (dy + side(differ(dx, dy - 1, 1), differ(dx, dy + 1, 1))) / shrink,
+  };
+}
+
 // Tie this picture's cards to the ones already being followed.
-function follow(found) {
+function follow(found, part, vw, vh) {
+  if (!part.whole) {
+    // Anything cut off by the edge of this part, rather than by the picture's own edge, is unreliable.
+    const edge = part.w * 0.015, cut = ([x, y]) => (part.x > 0 && x < part.x + edge) || (part.y > 0 && y < part.y + edge)
+      || (part.x + part.w < vw - 1 && x > part.x + part.w - edge) || (part.y + part.h < vh - 1 && y > part.y + part.h - edge);
+    found = found.filter(f => !f.corners.some(cut));
+  }
   const pairs = [];
   tracks.forEach(k => found.forEach(f => {
     const a = middle(k.corners), b = middle(f.corners), size = reach(k.corners), ratio = reach(f.corners) / size;
@@ -220,17 +297,29 @@ function follow(found) {
     k.exact = best.c;
     k.corners = k.corners.map((p, i) => [p[0] + (best.c[i][0] - p[0]) * a, p[1] + (best.c[i][1] - p[1]) * a]);
     k.turn = k.turn.map((v, i) => v * 0.8 + f.turn[(i - best.s + 4) % 4]);
+    // A card belongs to the closer scans once the ordinary ones lose it, and back again.
+    if (part.whole) k.far = false;
+    else if (k.missed) k.far = true;
     k.missed = 0;
     k.hits++;
     k.sure = k.sure * 0.7 + f.score * 0.3;
   }
-  for (const k of tracks) if (!used.has(k)) { k.missed++; k.sure *= 0.7; }
-  for (const k of tracks) k.shown = k.hits >= SEEN && k.sure > (k.shown ? HIDE : SHOW);
-  for (const k of tracks) if (k.missed > 4) ask('forget', { track: k.id });
-  tracks = tracks.filter(k => k.missed <= 4 && !(k.hits < 2 && k.missed));
+  // Only a scan that should have seen a card counts against it.
+  for (const k of tracks) {
+    k.fresh = used.has(k);
+    k.unseen = k.fresh ? 0 : k.unseen + 1;
+    if (!k.fresh && (k.far ? !part.whole && holds(part, k) : part.whole)) { k.missed++; k.sure *= 0.7; }
+  }
+  for (const k of tracks) k.shown = k.hits >= (k.far ? SEEN_CLOSE : SEEN) && k.sure > (k.shown ? HIDE : SHOW);
+  const gone = k => k.missed > (k.far ? 1 : 4) || k.unseen > STALE || (k.hits < 2 && k.missed) || (k.far && !inside(middle(k.corners), vw, vh));
+  for (const k of tracks) if (gone(k)) ask('forget', { track: k.id });
+  tracks = tracks.filter(k => !gone(k));
   for (const f of found) {
     if (!used.has(f)) {
-      tracks.push({ id: nextTrack++, corners: f.corners, exact: f.corners, turn: f.turn, missed: 0, hits: 1, sure: f.score, shown: false, looks: 0, lookedAt: 0, state: 'scanning', card: null });
+      // Up close, a piece of a near card can look like a small card.
+      const c = middle(f.corners), size = reach(f.corners);
+      if (!part.whole && tracks.some(k => reach(k.corners) > size * 1.6 && Math.hypot(...middle(k.corners).map((v, i) => v - c[i])) < reach(k.corners) * 0.5)) continue;
+      tracks.push({ id: nextTrack++, far: !part.whole, fresh: true, corners: f.corners.map(p => [...p]), exact: f.corners, unseen: 0, turn: f.turn, missed: 0, hits: 1, sure: f.score, shown: false, looks: 0, lookedAt: 0, state: 'scanning', card: null });
     }
   }
 }
@@ -381,7 +470,7 @@ function capture() {
     about: {
       version: VERSION, session, when: new Date().toISOString(), width: source.width, height: source.height,
       tracks: tracks.filter(k => !k.missed || k === picked).map(k => ({
-        id: k.id, missed: k.missed, corners: k.exact.map(p => p.map(Math.round)), sure: round(k.sure), shown: k.shown, hits: k.hits,
+        id: k.id, missed: k.missed, fresh: k.fresh, far: k.far, corners: k.exact.map(p => p.map(Math.round)), sure: round(k.sure), shown: k.shown, hits: k.hits,
         looks: k.looks, state: k.state, turn: k.turn.indexOf(Math.max(...k.turn)),
         card: k.card && { name: k.card.name, id: k.card.id, back: k.card.back, way: k.card.way, score: round(k.card.score), margin: round(k.card.margin) },
       })),
