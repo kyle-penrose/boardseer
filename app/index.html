@@ -26,6 +26,11 @@
   #names button { display: block; width: 100%; margin-top: 4px; padding: 10px; }
   #skip { margin-top: 10px; }
   #error { color: #ff8a80; }
+  #snap, #resume { position: fixed; bottom: calc(24px + env(safe-area-inset-bottom)); }
+  #snap { left: 50%; width: 72px; height: 72px; margin-left: -36px; padding: 0; border: 4px solid #fff; border-radius: 50%; background: #fff8; }
+  #snap:active { background: #fff; }
+  #resume { left: 16px; color: #fff; background: #000a; border: 1px solid #fff8; border-radius: 6px; }   /* away from the shutter, so a double tap can't undo it */
+  #start:not([hidden]) ~ :is(#snap, #resume), #answer:not([hidden]) ~ :is(#snap, #resume) { display: none; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -57,6 +62,9 @@
   </div>
 </div>
 
+<button id="snap" aria-label="Take a still" hidden></button>
+<button id="resume" hidden>Back to camera</button>
+
 <script>
 const $ = id => document.getElementById(id);
 const video = $('video'), outlines = $('outlines'), pen = outlines.getContext('2d');
@@ -75,7 +83,7 @@ const STALE = 16;         // scans an outline may go without being seen again, w
 const SEEN_CLOSE = 2;     // closer scans come round less often, so fewer are needed to show an outline
 
 // Raise this number whenever anything in app/ changes, so phones don't mix old and new files.
-const VERSION = 7;
+const VERSION = 8;
 
 let stream = null, tracks = [], nextTrack = 1, picked = null, opening = false;
 
@@ -130,13 +138,13 @@ async function openCamera() {
 }
 $('go').onclick = openCamera;
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden || !stream) return;
-  setTimeout(() => {
-    const t = stream.getVideoTracks()[0];
-    if (t.readyState === 'ended' || t.muted) openCamera();
-    else if (video.paused) video.play().catch(() => {});
-  }, 1000);
+  if (!document.hidden && stream) setTimeout(() => { if (!still) checkCamera(); }, 1000);
 });
+function checkCamera() {
+  const t = stream.getVideoTracks()[0];
+  if (t.readyState === 'ended' || t.muted) openCamera();
+  else if (video.paused) video.play().catch(() => {});
+}
 
 // ---------- The loop: find cards, then look closer at one or two ----------
 
@@ -154,40 +162,60 @@ function put(target, source, width, height, ...from) {
   target.x.drawImage(source, ...(from.length ? from : [0, 0, source.videoWidth || source.width, source.videoHeight || source.height]), 0, 0, width, height);
 }
 
+// Find the cards in one part of a picture.
+async function scan(source, part) {
+  const shrink = Math.sqrt(DETAIL / (source.width * source.height));   // same shape as the video, in steps of 32
+  const w = Math.round(source.width * shrink / 32) * 32, h = Math.round(source.height * shrink / 32) * 32;
+  put(half, source, w * 2, h * 2, part.x, part.y, part.w, part.h);   // halving in steps keeps small cards from shimmering
+  put(small, half.c, w, h);
+  const pixels = small.x.getImageData(0, 0, w, h).data;
+  const { found } = await ask('find', { pixels, width: w, height: h }, [pixels.buffer]);
+  return found.map(f => ({ ...f, corners: f.corners.map(([x, y]) => [part.x + x * part.w / w, part.y + y * part.h / h]) }));
+}
+
 let running = false;
 async function run() {
   running = true;
   let shown = performance.now(), cycle = 0, whole = 0;   // whole: ordinary scans in a row
   for (;;) {
+    for (const k of dropped.splice(0)) ask('forget', { track: k.id });
+    if (still) {
+      try {
+        await study();
+      } catch (e) {
+        $('stats').textContent = `Error: ${e.message}`;
+        await new Promise(r => setTimeout(r, 500));
+      }
+      continue;
+    }
     if (document.hidden || video.readyState < 2 || !video.videoWidth) {
       await new Promise(r => setTimeout(r, 200));
       continue;
     }
+    const mine = view;
     try {
       const vw = video.videoWidth, vh = video.videoHeight;
-      const shrink = Math.sqrt(DETAIL / (vw * vh));   // same shape as the video, in steps of 32
-      const w = Math.round(vw * shrink / 32) * 32, h = Math.round(vh * shrink / 32) * 32;
       put(next, video, vw, vh);
       // Ordinary and closer scans take turns, but a new near card gets confirmed first.
       const waiting = tracks.some(k => !k.far && !k.missed && k.hits < SEEN && k.sure > SHOW);
       const closer = whole >= (waiting ? SEEN : 1);
       whole = closer ? 0 : whole + 1;
       const part = closer ? choosePart(vw, vh) : { x: 0, y: 0, w: vw, h: vh, whole: true };
-      put(half, next.c, w * 2, h * 2, part.x, part.y, part.w, part.h);   // halving in steps keeps small cards from shimmering
-      put(small, half.c, w, h);
       const moved = movement(next.c);
-      const pixels = small.x.getImageData(0, 0, w, h).data;
       let t = performance.now();
-      const { found } = await ask('find', { pixels, width: w, height: h }, [pixels.buffer]);
+      const found = await scan(next.c, part);
+      if (view !== mine) continue;   // a still was taken meanwhile: leave its picture and outlines alone
       const findTime = performance.now() - t;
       [full, next] = [next, full];
       for (const k of tracks) for (const c of [k.corners, k.exact]) for (const p of c) { p[0] += moved.x; p[1] += moved.y; }
-      follow(found.map(f => ({ ...f, corners: f.corners.map(([x, y]) => [part.x + x * part.w / w, part.y + y * part.h / h]) })), part, vw, vh);
+      follow(found, part, vw, vh);
       draw();
       t = performance.now();
       const turn = tracks.filter(k => k.shown && k.fresh).sort((a, b) => urgency(b) - urgency(a)).slice(0, 2);
-      for (const k of turn) await look(k);
+      for (const k of turn) if (view === mine) await look(k);
+      if (view !== mine) continue;
       draw();
+      $('snap').hidden = false;
       autosave();
       const now = performance.now();
       cycle = cycle ? cycle * 0.8 + (now - shown) * 0.2 : now - shown;
@@ -199,6 +227,90 @@ async function run() {
       await new Promise(r => setTimeout(r, 500));
     }
   }
+}
+
+// ---------- A still: hold the picture and its outlines, and tap them from anywhere ----------
+
+let still = false, settled = false, view = 0;   // view: goes up whenever the still starts or ends
+const dropped = [];            // cards no longer followed, for the worker to forget between jobs
+
+$('snap').onclick = () => {
+  still = true;
+  settled = false;
+  view++;
+  // `full` is the picture these outlines were found in, so the two belong together.
+  dropped.push(...tracks.filter(k => !k.shown));
+  tracks = tracks.filter(k => k.shown);
+  for (const k of tracks) {
+    k.tries = 0;
+    k.corners = k.exact.map(p => [...p]);   // live outlines are smoothed, so they trail behind a moving phone
+  }
+  $('snap').hidden = true;
+  $('resume').hidden = false;
+  draw();
+};
+$('resume').onclick = () => {
+  still = false;
+  view++;
+  // The phone has moved since, so start afresh.
+  dropped.push(...tracks);
+  tracks = [];
+  before = null;
+  $('resume').hidden = true;
+  draw();
+  checkCamera();
+};
+addEventListener('resize', () => { if (still) draw(); });
+
+// Live outlines are a little off while the phone moves. The still doesn't move, so there is time
+// to place each one exactly, with a closer look centred on the card and any neighbours that fit.
+async function settle() {
+  const mine = view, { width: vw, height: vh } = full.c, w = vw / CLOSER, h = vh / CLOSER;
+  const between = (v, most) => Math.max(0, Math.min(most, v));
+  let left = [...tracks].sort((a, b) => reach(a.corners) - reach(b.corners));
+  while (left.length) {
+    const [x, y] = middle(left[0].corners);
+    let part = { x: between(x - w / 2, vw - w), y: between(y - h / 2, vh - h), w, h };
+    // A card needs some room around it, except where the picture itself ends.
+    const fits = k => {
+      const room = reach(k.corners) / 4;
+      return k.corners.every(([x, y]) => (!part.x || x > part.x + room) && (!part.y || y > part.y + room)
+        && (part.x + w > vw - 1 || x < part.x + w - room) && (part.y + h > vh - 1 || y < part.y + h - room));
+    };
+    let now = left.filter(fits);
+    if (!now.length) {   // too big for a closer look, and so are the rest
+      part = { x: 0, y: 0, w: vw, h: vh, whole: true };
+      now = left;
+    }
+    left = left.filter(k => !now.includes(k));
+    const found = await scan(full.c, part);
+    if (view !== mine) return;
+    for (const { k, best } of pairUp(found)) {
+      if (!now.includes(k)) continue;
+      k.exact = best.c;
+      k.corners = best.c.map(p => [...p]);
+      k.missed = 0;
+      k.fresh = true;
+    }
+    draw();
+  }
+  settled = true;
+}
+
+// Keep looking at the cards that have no name yet, then rest.
+async function study() {
+  if (!settled) return settle();
+  const k = tracks.filter(k => k.state !== 'success' && k.tries < GIVE_UP).sort((a, b) => (b === picked) - (a === picked) || a.tries - b.tries)[0];
+  $('stats').textContent = `Still  cards ${tracks.length}`;
+  if (!k) return new Promise(r => setTimeout(r, 100));
+  k.tries++;
+  await look(k);
+  if (!still) return;
+  if (k.state === 'scanning' && k.tries >= GIVE_UP) {
+    k.state = 'failed';
+    if (k === picked) showAnswer();
+  }
+  draw();
 }
 
 const urgency = k => (k === picked ? 100 : 0) + (k.state === 'success' ? 0 : 50 / (1 + k.looks)) + (performance.now() - k.lookedAt) / 1000;
@@ -266,6 +378,29 @@ function movement(source) {
   };
 }
 
+// Which found card is which followed card: closest first, each used once.
+function pairUp(found) {
+  const pairs = [], used = new Set();
+  tracks.forEach(k => found.forEach(f => {
+    const a = middle(k.corners), b = middle(f.corners), size = reach(k.corners), ratio = reach(f.corners) / size;
+    const d = Math.hypot(a[0] - b[0], a[1] - b[1]) / size;
+    if (d < 0.6 && ratio > 0.6 && ratio < 1.6) pairs.push({ k, f, d });
+  }));
+  pairs.sort((a, b) => a.d - b.d);
+  return pairs.filter(pair => {
+    const { k, f } = pair;
+    if (used.has(k) || used.has(f)) return false;
+    used.add(k).add(f);
+    // The finder may start from a different corner each time. Line it up with last time.
+    for (let s = 0; s < 4; s++) {
+      const c = k.corners.map((_, i) => f.corners[(i + s) % 4]);
+      const far = c.reduce((t, p, i) => t + Math.hypot(p[0] - k.corners[i][0], p[1] - k.corners[i][1]), 0);
+      if (!pair.best || far < pair.best.far) pair.best = { far, c, s };
+    }
+    return true;
+  });
+}
+
 // Tie this picture's cards to the ones already being followed.
 function follow(found, part, vw, vh) {
   if (!part.whole) {
@@ -274,24 +409,9 @@ function follow(found, part, vw, vh) {
       || (part.x + part.w < vw - 1 && x > part.x + part.w - edge) || (part.y + part.h < vh - 1 && y > part.y + part.h - edge);
     found = found.filter(f => !f.corners.some(cut));
   }
-  const pairs = [];
-  tracks.forEach(k => found.forEach(f => {
-    const a = middle(k.corners), b = middle(f.corners), size = reach(k.corners), ratio = reach(f.corners) / size;
-    const d = Math.hypot(a[0] - b[0], a[1] - b[1]) / size;
-    if (d < 0.6 && ratio > 0.6 && ratio < 1.6) pairs.push({ k, f, d });
-  }));
-  pairs.sort((a, b) => a.d - b.d);
   const used = new Set();
-  for (const { k, f, d } of pairs) {
-    if (used.has(k) || used.has(f)) continue;
+  for (const { k, f, d, best } of pairUp(found)) {
     used.add(k).add(f);
-    // The finder may start from a different corner each time. Line it up with last time.
-    let best = null;
-    for (let s = 0; s < 4; s++) {
-      const c = k.corners.map((_, i) => f.corners[(i + s) % 4]);
-      const far = c.reduce((t, p, i) => t + Math.hypot(p[0] - k.corners[i][0], p[1] - k.corners[i][1]), 0);
-      if (!best || far < best.far) best = { far, c, s };
-    }
     // Small wobbles are smoothed away; real movement is followed at once.
     const a = Math.min(1, 0.35 + d * 6);
     k.exact = best.c;
@@ -356,8 +476,11 @@ async function look(k) {
 
 // The video fills the screen, so part of it is cropped off.
 function toScreen() {
-  const s = Math.max(innerWidth / video.videoWidth, innerHeight / video.videoHeight);
-  return { s, x: (innerWidth - video.videoWidth * s) / 2, y: (innerHeight - video.videoHeight * s) / 2 };
+  const w = still ? full.c.width : video.videoWidth, h = still ? full.c.height : video.videoHeight;
+  // A still doesn't turn with the phone, so then show all of it instead.
+  const turned = still && (w > h) !== (innerWidth > innerHeight);
+  const s = Math[turned ? 'min' : 'max'](innerWidth / w, innerHeight / h);
+  return { s, x: (innerWidth - w * s) / 2, y: (innerHeight - h * s) / 2 };
 }
 
 function draw() {
@@ -368,7 +491,12 @@ function draw() {
   }
   pen.setTransform(1, 0, 0, 1, 0, 0);
   pen.clearRect(0, 0, outlines.width, outlines.height);
+  if (still) pen.fillRect(0, 0, outlines.width, outlines.height);   // black, over the live video
   pen.setTransform(d * v.s, 0, 0, d * v.s, d * v.x, d * v.y);
+  if (still) {
+    pen.imageSmoothingQuality = 'high';
+    pen.drawImage(full.c, 0, 0);
+  }
   pen.lineJoin = 'round';
   for (const k of tracks) {
     if (!k.shown) continue;
