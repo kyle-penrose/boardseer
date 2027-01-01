@@ -19,6 +19,7 @@
   #answer.naming { bottom: auto; top: 0; padding-top: calc(12px + env(safe-area-inset-top)); }   /* clear of the keyboard */
   #answer.naming #close { top: env(safe-area-inset-top); }
   #report { margin-top: 10px; }
+  #report button { padding: 14px 10px; }   /* three fit side by side */
   #training { position: fixed; left: 8px; top: calc(26px + env(safe-area-inset-top)); padding: 8px 12px; font-size: 14px; color: #fff; background: #000a; border: 1px solid #fff8; border-radius: 6px; }
   #training[aria-pressed=true] { background: #b71c1c; }
   #search { font: inherit; width: 100%; box-sizing: border-box; margin: 10px 0 4px; padding: 10px; }
@@ -70,7 +71,7 @@ const GIVE_UP = 6;        // looks without an answer before saying "Failed to Id
 const DETAIL = 672 * 384;  // how many pixels the finder sees
 
 // Raise this number whenever anything in app/ changes, so phones don't mix old and new files.
-const VERSION = 3;
+const VERSION = 4;
 
 let stream = null, tracks = [], nextTrack = 1, picked = null, opening = false;
 
@@ -316,7 +317,6 @@ function showAnswer() {
   $('answer').classList.toggle('naming', naming);
   $('report').hidden = !report || naming;
   $('wrong').hidden = $('notcard').hidden = !picked;
-  $('missed').hidden = !!picked;
   $('naming').hidden = !naming;
   if (naming || !picked) {
     $('title').textContent = naming ? 'Which card is it?' : 'No outline here';
@@ -397,6 +397,7 @@ function sendReport(type, name = null) {
   const { picture, about, at, track } = report;
   report = null;
   picked = null;
+  // A missed card can overlap an outlined one. Then `track` is that neighbour, not the missed card.
   keep(picture, { kind: 'mistake', ...about, mistake: { type, at, track: track?.id ?? null, name } });
   showAnswer();
   draw();
