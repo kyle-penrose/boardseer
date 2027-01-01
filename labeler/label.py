@@ -82,8 +82,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": "unknown image"})
         with lock:
             labels = read_labels()
-            if data["cards"]:
-                labels[data["image"]] = {k: data[k] for k in ("width", "height", "cards")}
+            # Training pictures have more notes, such as what is not a card. Keep those.
+            entry = {**labels.get(data["image"], {}), **{k: data[k] for k in ("width", "height", "cards")}}
+            if data["cards"] or entry.get("not") or entry.get("unsure"):
+                labels[data["image"]] = entry
             else:
                 labels.pop(data["image"], None)
             write_labels(labels)

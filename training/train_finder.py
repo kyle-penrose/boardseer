@@ -1,7 +1,7 @@
 """Trains the network that finds cards in the camera picture.
 
-Usage: python training/train_finder.py [steps] [weights to start from]     writes cache/finder.pt
-Needs the scenes made by render.py.
+Usage: python training/train_finder.py [steps] [weights to start from]     writes cache/finder-new.pt
+Needs the scenes made by render.py. Also uses the checked pictures in training-data, if any.
 
 For every cell of a grid (one per 4 pixels) it predicts: is this a card's centre,
 where are its four corners, and which corner is the card's own top-left.
@@ -23,7 +23,10 @@ import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 from torch import nn  # noqa: E402
 
+from real import Crops  # noqa: E402
+
 STRIDE, MOST, UNIT = 4, 64, 16.0
+REAL = 0.25   # share of each batch that comes from real pictures
 GRID = SIZE // STRIDE
 MEAN, STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
 
@@ -88,14 +91,18 @@ class Pool:
     """Scenes held on the graphics card. Each is used several times, with different
     light, blur and rotation. A background thread keeps swapping in new ones."""
 
-    def __init__(self, room=3500):
-        self.files = sorted((CACHE / "scenes").glob("*.pkl"))
+    def __init__(self, room=3500, crops=None):
+        self.files, self.crops = sorted((CACHE / "scenes").glob("*.pkl")), crops
         self.queue, self.parts, self.count, self.room = queue.Queue(60), None, 0, room
         threading.Thread(target=self.read, daemon=True).start()
         while self.count < room - 8:
             self.add()
 
     def read(self):
+        if self.crops:
+            while True:
+                rows = [self.crops.make(targets, STRIDE) for _ in range(8)]
+                self.queue.put([torch.from_numpy(np.stack(c)) for c in zip(*rows)])
         while True:
             random.shuffle(self.files)
             for i in range(0, len(self.files), 8):   # mix scenes from several files
@@ -174,6 +181,16 @@ def develop(x):
     return (x + torch.randn_like(x) * rand(0, 0.035)).clamp(0, 1)
 
 
+def touch_up(x):
+    """Real pictures already have real light and blur, so these only vary a little."""
+    rand = lambda low, high: torch.rand(len(x), 1, 1, 1, device=x.device) * (high - low) + low
+    warm = torch.randn(len(x), 1, 1, 1, device=x.device) * 0.06
+    x = x.clamp(1e-4) ** rand(0.75, 1.35) * rand(0.7, 1.2) * torch.cat([1 + warm, torch.ones_like(warm), 1 - warm], 1)
+    if random.random() < 0.4:
+        x = blur(x, random.uniform(0.3, 0.9))
+    return (x + torch.randn_like(x) * rand(0, 0.02)).clamp(0, 1)
+
+
 def losses(out, heat, care, who, quads):
     p = out[:, 0].float().sigmoid().clamp(1e-4, 1 - 1e-4)
     at = heat > 0.99
@@ -199,7 +216,9 @@ def main():
     if len(sys.argv) > 2:
         model.load_state_dict(torch.load(sys.argv[2]))
         rate = 1e-3
-    pool = Pool()
+    pool, crops = Pool(), Crops(SIZE)
+    real = Pool(600, crops) if crops.items else None
+    print(f"{len(pool.files)} files of scenes, {len(crops.items)} real pictures", flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), rate, weight_decay=0.02)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, rate, total_steps=steps, pct_start=0.1)
     scaler, totals, start = torch.amp.GradScaler(), np.zeros(4), time.time()
@@ -207,8 +226,15 @@ def main():
     for step in range(1, steps + 1):
         if step % 4 == 0:
             pool.add()
-        image, heat, care, who, quads = pool.take(batch)
+            if real:
+                real.add()
+        extra = round(batch * REAL) if real else 0
+        image, heat, care, who, quads = pool.take(batch - extra)
         image = develop(image.float() / 255)
+        if real:
+            more = real.take(extra)
+            image = torch.cat([image, touch_up(more[0].float() / 255)])
+            heat, care, who, quads = (torch.cat(pair) for pair in zip((heat, care, who, quads), more[1:]))
         with torch.autocast("cuda"):
             out = model(image)
         center, corner, turn, right = losses(out, heat, care, who, quads)
@@ -224,7 +250,7 @@ def main():
             print(f"{step}/{steps}  centre {c:.3f}  corner error {k:.3f}  orientation {r:.1%}  {time.time() - start:.0f}s", flush=True)
             totals[:] = 0
         if step % 500 == 0 or step == steps:
-            torch.save(average.module.state_dict(), CACHE / "finder.pt")
+            torch.save(average.module.state_dict(), CACHE / "finder-new.pt")
 
 
 if __name__ == "__main__":

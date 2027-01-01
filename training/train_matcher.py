@@ -1,9 +1,10 @@
 """Trains the network that turns a flattened card into a vector to look up.
 
-Usage: python training/train_matcher.py [steps] [weights to start from]     writes cache/matcher.pt
+Usage: python training/train_matcher.py [steps] [weights to start from]     writes cache/matcher-new.pt
 
 Each step shows it clean cards and badly photographed versions of the same cards,
 and asks it to pair them up. Look-alike cards are put in the same batch on purpose.
+Real photos of known cards from training-data are mixed in, if there are any.
 """
 import json
 import sys
@@ -14,6 +15,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+import real
 
 CACHE = Path(__file__).resolve().parent.parent / "cache"
 W, H, DIM = 112, 160, 128
@@ -123,6 +126,19 @@ def photograph(clean, other, width=None):
     return (x + torch.randn_like(x) * rand(n, 0, 0.04)).clamp(0, 1)
 
 
+def rephotograph(photos):
+    """Real photos with some room around the card: cut them out a little differently each time."""
+    n, room = len(photos), photos.shape[2] / H   # the card itself fills 1/room of the photo
+    corners = torch.tensor([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]], device="cuda") + torch.randn(n, 4, 2, device="cuda").clamp(-2, 2) * 0.045
+    yy, xx = torch.meshgrid(torch.linspace(-1, 1, H, device="cuda"), torch.linspace(-1, 1, W, device="cuda"), indexing="ij")
+    p = torch.stack([xx, yy, torch.ones_like(xx)], 2).view(1, -1, 3) @ homography(corners).transpose(1, 2)
+    x = F.grid_sample(photos, (p[..., :2] / p[..., 2:]).view(n, H, W, 2) / room, align_corners=False, padding_mode="border")
+    warm = torch.randn(n, 1, 1, 1, device="cuda") * 0.08
+    x = x.clamp(1e-4, 1) ** rand(n, 0.75, 1.35) * rand(n, 0.7, 1.2) * torch.cat([1 + warm, torch.ones_like(warm), 1 - warm], 1)
+    x = x + glare(n) * chance(n, 0.15)
+    return (x + torch.randn_like(x) * rand(n, 0, 0.02)).clamp(0, 1)
+
+
 def blur(x, sigma):
     r = int(3 * sigma + 1)
     k = torch.exp(-torch.arange(-r, r + 1, device="cuda").float() ** 2 / (2 * sigma**2))
@@ -189,6 +205,10 @@ def main():
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, rate, total_steps=steps, pct_start=0.1)
     average = torch.optim.swa_utils.AveragedModel(model, multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(0.998), use_buffers=True)
     scaler, total, start = torch.amp.GradScaler(), 0.0, time.time()
+    photos, known = real.cards(W, H)
+    if known:
+        photos, known = torch.from_numpy(photos).cuda(), torch.tensor(known, device="cuda")
+    print(f"{len(known)} real photos of cards", flush=True)
     near = neighbours(embed_all(model, cards), names) if len(sys.argv) > 2 else None
     for step in range(1, steps + 1):
         if step % 500 == 1 and step > 1:
@@ -199,8 +219,13 @@ def main():
             alike = near[seeds[:, None], torch.randint(near.shape[1], (len(seeds), 3), device="cuda")]
             pick = torch.cat([seeds, alike.flatten()])
             pick = pick[torch.randperm(batch, device="cuda")]
+        some = torch.randint(len(known), (min(len(known), batch // 10),), device="cuda") if len(known) else []
+        if len(some):
+            pick[:len(some)] = known[some]
         clean = load(cards, pick)
         photo = photograph(clean, clean[torch.randperm(batch, device="cuda")])
+        if len(some):
+            photo[:len(some)] = rephotograph(load(photos, some))
         with torch.autocast("cuda"):
             v = model(torch.cat([photo, clean, clean[:batch // 4].flip(2, 3)])).float()
         q, r, upside_down = v[:batch], v[batch:2 * batch], v[2 * batch:]
@@ -220,7 +245,7 @@ def main():
             print(f"{step}/{steps}  loss {total / 200:.3f}  {time.time() - start:.0f}s", flush=True)
             total = 0.0
         if step % 1000 == 0 or step == steps:
-            torch.save(average.module.state_dict(), CACHE / "matcher.pt")
+            torch.save(average.module.state_dict(), CACHE / "matcher-new.pt")
             print("   right name first:", test(average.module, cards, names), flush=True)
 
 

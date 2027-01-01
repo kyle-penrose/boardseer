@@ -1,6 +1,8 @@
 """Draws the training scenes ahead of time, so training doesn't have to wait for them.
 
-Usage: python training/render.py [scenes] [processes]     fills cache/scenes
+Usage: python training/render.py [scenes] [processes] [low]     fills cache/scenes
+
+"low" makes test scenes instead, all at low camera angles, in cache/holdout-low.
 """
 import multiprocessing
 import pickle
@@ -12,22 +14,25 @@ from scenes import CACHE, Scenes
 import cv2
 import numpy as np
 
-OUT, CHUNK = CACHE / "scenes", 100
+LOW = "low" in sys.argv
+OUT, CHUNK = CACHE / ("holdout-low" if LOW else "scenes"), 100
 
 
 def render(number):
     path = OUT / f"{number:04}.pkl"
     if path.exists():
         return
-    random.seed(number), np.random.seed(number)
+    seed = number + (900_000 if LOW else 50_000)   # never the same scenes for training and testing
+    random.seed(seed), np.random.seed(seed)
     global scenes
     if "scenes" not in globals():
-        scenes = Scenes()
+        scenes = Scenes(LOW)
     made = []
     for _ in range(CHUNK):
         image, quads, seen = scenes.make()
         made.append((cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 93])[1], quads, seen))
-    path.write_bytes(pickle.dumps(made))
+    path.with_suffix(".tmp").write_bytes(pickle.dumps(made))
+    path.with_suffix(".tmp").replace(path)
 
 
 if __name__ == "__main__":

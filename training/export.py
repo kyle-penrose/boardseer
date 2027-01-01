@@ -1,8 +1,12 @@
 """Writes everything the phone page needs into app/data.
 
-Usage: python training/export.py
+Usage: python training/export.py [new]
+
+"new" first makes the newly trained weights the current ones. The ones they replace are
+kept as cache/finder-before.pt and cache/matcher-before.pt.
 """
 import json
+import sys
 import uuid
 from pathlib import Path
 
@@ -24,6 +28,10 @@ def write(model, weights, example, inputs, outputs, axes, name):
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
+    for kind in ("finder", "matcher") if "new" in sys.argv else ():
+        if (CACHE / f"{kind}-new.pt").exists():
+            (CACHE / f"{kind}.pt").replace(CACHE / f"{kind}-before.pt")
+            (CACHE / f"{kind}-new.pt").replace(CACHE / f"{kind}.pt")
     write(Finder(False), "finder.pt", torch.zeros(1, 3, 672, 384), "image", "cards", {"image": {2: "h", 3: "w"}, "cards": {2: "gh", 3: "gw"}}, "finder.onnx")
     matcher = Matcher(False)
     write(matcher, "matcher.pt", torch.zeros(2, 3, H, W), "card", "vector", {"card": {0: "n"}, "vector": {0: "n"}}, "matcher.onnx")

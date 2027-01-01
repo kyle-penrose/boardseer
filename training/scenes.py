@@ -17,7 +17,8 @@ CORNERS = np.float32([[-.5, -ASPECT / 2], [.5, -ASPECT / 2], [.5, ASPECT / 2], [
 
 
 class Scenes:
-    def __init__(self):
+    def __init__(self, low=False):
+        self.low = low   # only low camera angles, for testing
         self.cards = np.load(CACHE / "scene_cards.npy", mmap_mode="r")
         self.textures = np.load(CACHE / "textures.npy", mmap_mode="r")
         self.rooms = np.load(CACHE / "rooms.npy", mmap_mode="r")
@@ -36,8 +37,9 @@ class Scenes:
         """Homography from the table plane (in card widths) to the picture."""
         f = random.uniform(480, 900)
         width = math.exp(random.uniform(math.log(17), math.log(190)))
-        tilt = math.radians(random.triangular(0, 66, 42))
-        roll = math.radians(random.gauss(0, 9))
+        # Across a room, a card on a table is seen from a very low angle.
+        tilt = math.radians(random.uniform(56, 76) if self.low else random.triangular(0, 77, 52))
+        roll = math.radians(random.gauss(0, 12))
         rx = np.array([[1, 0, 0], [0, math.cos(tilt), math.sin(tilt)], [0, -math.sin(tilt), math.cos(tilt)]])
         rz = np.array([[math.cos(roll), -math.sin(roll), 0], [math.sin(roll), math.cos(roll), 0], [0, 0, 1]])
         r = rz @ rx
@@ -93,6 +95,7 @@ class Scenes:
         inverse = np.linalg.inv(h)
         spots, crowded = [], random.random() < 0.3
         sides = [0, 0, 180, 180, 90, 270]
+        loose = random.choice([0.1, 0.1, 0.9])   # neat rows, or cards dropped anywhere
         for _ in range(random.choice([0, 1, 2, 4, 6, 9, 13, 18, 26])):
             for _ in range(6):
                 spot = project(inverse, np.float32([[random.uniform(-10, SIZE + 10), random.uniform(-10, SIZE + 10)]]))[0]
@@ -103,7 +106,7 @@ class Scenes:
             else:
                 continue
             angle = random.choice(sides) + (90 if random.random() < 0.25 else 0) + random.gauss(0, 5)
-            if random.random() < 0.12:
+            if random.random() < loose:
                 angle = random.uniform(0, 360)
             spots.append((spot, angle))
             if random.random() < 0.12:   # a pile, each card showing the top of the one below
@@ -218,6 +221,8 @@ class Scenes:
             scene = cv2.resize(room[y:y + k, x:x + k], (SIZE, SIZE), interpolation=cv2.INTER_LINEAR)
         self.decoys(scene, owner, h, random.choice([0, 1, 2, 4, 8]))
         sleeve = [random.randint(0, 255) for _ in range(3)] if random.random() < 0.6 else None
+        if sleeve and random.random() < 0.5:   # most sleeves are black, or dark grey under a light
+            sleeve = [max(0, random.choice([8, 30, 70, 100]) + random.randint(-8, 8))] * 3
         quads = []
         for spot, angle in [] if empty else self.layout(h):
             quad = project(h, turn(CORNERS, angle) + spot)

@@ -8,3 +8,4 @@ onnx==1.24.0
 onnxruntime-directml==1.24.4
 pillow==13.0.0
 segno==1.6.6
+modal==1.7.1

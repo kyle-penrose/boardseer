@@ -20,9 +20,10 @@ from train_matcher import CACHE, H, W, Matcher, embed_all, load, photograph
 TEST = CACHE.parent / "test-images"
 
 
-def find(model, image, least=0.3):
-    """Corners of every card, from the card's own top-left, in pixels of the image."""
-    h, w = (672, 384) if image.shape[0] > image.shape[1] else (384, 672)
+def find(model, image, least=0.3, zoom=1):
+    """Corners of every card, from the card's own top-left, in pixels of the image.
+    A zoom of 2 looks at twice the detail the phone uses."""
+    h, w = (672 * zoom, 384 * zoom) if image.shape[0] > image.shape[1] else (384 * zoom, 672 * zoom)
     small = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA)
     out = model(torch.from_numpy(small[..., ::-1].copy()).cuda().permute(2, 0, 1)[None].float() / 255)[0].cpu()
     score, found = out[0].sigmoid(), []
